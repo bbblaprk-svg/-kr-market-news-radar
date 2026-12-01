@@ -1,5 +1,6 @@
 """Fail-closed additive integration into the existing HTTP handler.
-Collector functions untouched. Also installs the independent US_PRE_NXT_SYNC sidecar.
+Collector functions untouched. Also installs the independent US_PRE_NXT_SYNC sidecar
+and TOPDOWN_ZERO_BASE_FULLSCAN_V2 runtime adapter.
 """
 from pathlib import Path
 import sys
@@ -23,6 +24,7 @@ MARK='OPERATIONS_PROJECTION_V1'
 SYNC_MARK='US_PRE_NXT_SYNC_V1_HOOK'
 NXT_R8_MARK='NXT_LANE_REPAIR_R8_HOOK'
 LS_AUTH_MARK='LS_AUTH_RECOVERY_R9_HOOK'
+TOPDOWN_V2_MARK='TOPDOWN_ZERO_BASE_FULLSCAN_V2_HOOK'
 
 
 def _install_ls_auth_hook(source: str) -> str:
@@ -73,22 +75,43 @@ def _install_nxt_r8_hook(source: str) -> str:
     return source.replace(anchor, hook, 1)
 
 
+def _install_topdown_v2_hook(source: str) -> str:
+    """Attach the V2 runtime only after OPERATIONS and US_PRE_NXT are installed."""
+    hook=(
+        '# '+TOPDOWN_V2_MARK+'\n'
+        'from operations.topdown_fullscan_adapter_v1 import install as _topdown_v2_install\n'
+        '_topdown_v2_install(OPERATIONS, globals())\n'
+    )
+    if TOPDOWN_V2_MARK in source:
+        expected='from operations.topdown_fullscan_adapter_v1 import install as _topdown_v2_install\n'
+        if source.count(expected) != 1:
+            raise RuntimeError('TOPDOWN_V2 existing hook import mismatch')
+        return source
+
+    # Existing deployed app already contains the US_PRE_NXT hook. Place the
+    # new adapter immediately after it so OPERATIONS is already constructed.
+    anchor='_us_pre_nxt_sync_install(_operations_engine)\n'
+    if source.count(anchor) != 1:
+        raise RuntimeError('TOPDOWN_V2 US_PRE_NXT anchor mismatch')
+    return source.replace(anchor, anchor+hook, 1)
+
+
 def _install_sync_hook(source: str) -> str:
     source=_install_ls_auth_hook(source)
     source=_install_nxt_r8_hook(source)
-    if SYNC_MARK in source:
-        return source
-    anchor='OPERATIONS = _operations_attach(globals())\n'
-    if source.count(anchor) != 1:
-        raise RuntimeError('US_PRE_NXT_SYNC attach anchor mismatch')
-    hook=(
-        anchor+
-        '# '+SYNC_MARK+'\n'
-        'from operations.us_pre_nxt_sync import install as _us_pre_nxt_sync_install\n'
-        'from operations import engine as _operations_engine\n'
-        '_us_pre_nxt_sync_install(_operations_engine)\n'
-    )
-    return source.replace(anchor, hook, 1)
+    if SYNC_MARK not in source:
+        anchor='OPERATIONS = _operations_attach(globals())\n'
+        if source.count(anchor) != 1:
+            raise RuntimeError('US_PRE_NXT_SYNC attach anchor mismatch')
+        hook=(
+            anchor+
+            '# '+SYNC_MARK+'\n'
+            'from operations.us_pre_nxt_sync import install as _us_pre_nxt_sync_install\n'
+            'from operations import engine as _operations_engine\n'
+            '_us_pre_nxt_sync_install(_operations_engine)\n'
+        )
+        source=source.replace(anchor, hook, 1)
+    return _install_topdown_v2_hook(source)
 
 
 def patch(path):
@@ -119,7 +142,11 @@ def patch(path):
         'OPERATIONS = _operations_attach(globals())\n'
         '# '+SYNC_MARK+'\n'
         'from operations.us_pre_nxt_sync import install as _us_pre_nxt_sync_install\n'
+        'from operations import engine as _operations_engine\n'
         '_us_pre_nxt_sync_install(_operations_engine)\n'
+        '# '+TOPDOWN_V2_MARK+'\n'
+        'from operations.topdown_fullscan_adapter_v1 import install as _topdown_v2_install\n'
+        '_topdown_v2_install(OPERATIONS, globals())\n'
     )
     s=s.replace(anchor,integration+anchor,1)
 
