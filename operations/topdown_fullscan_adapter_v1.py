@@ -38,7 +38,7 @@ from . import engine as e
 from . import topdown_zero_base_fullscan_v2 as td
 
 
-VERSION = "TOPDOWN_ZERO_BASE_FULLSCAN_ADAPTER_V1_4_AUDITED_FINAL_20261201"
+VERSION = "TOPDOWN_ZERO_BASE_FULLSCAN_ADAPTER_V1_4_1_SYMBOL_COMPAT_20261201"
 
 
 def _n(v):
@@ -284,7 +284,7 @@ class TopdownRuntime:
         codes = [_code(r.get("code") or r.get("symbol")) for r in rows]
         if not codes or any(not c for c in codes) or len(set(codes)) != len(codes):
             raise RuntimeError("FULL_MASTER_DUPLICATE_OR_EMPTY_SYMBOL")
-        if any(len(c) != 6 or not c.isdigit() for c in codes):
+        if any(len(c) != 6 or not all(("0" <= ch <= "9") or ("A" <= ch <= "Z") for ch in c) for c in codes):
             raise RuntimeError("FULL_MASTER_SYMBOL_FORMAT_INVALID")
 
         return rows, {
