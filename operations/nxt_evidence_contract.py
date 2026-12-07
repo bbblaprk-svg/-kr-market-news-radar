@@ -1,6 +1,8 @@
 """Single fail-closed NXT display projection. Snapshots are discovery evidence, not BUY authority."""
 from __future__ import annotations
 from datetime import date
+from pathlib import Path
+import json, os
 
 PROMOTION={"PRIME","ARMED","PRE_EXPLOSION_ARMED","ACTION","BUY"}
 BAD={"STALE","REST_STALE","EXPIRED"}
@@ -40,7 +42,7 @@ def _approved(row,registry,e,current,active):
 def project_row(src,registry,e,current,active):
     z=dict(src)
     z["discovery_classification"]=src.get("classification")
-    if registry and registry.get("market")=="NXT" and registry.get("code")==z.get("code"):
+    if registry and registry.get("market")=="NXT" and registry.get("code")==z.get("code") and registry.get("lane")==z.get("lane"):
         rp=e.dt(registry.get("price_asof"));sp=e.dt(z.get("price_asof"))
         if rp and (not sp or rp>=sp) and e.fresh(registry.get("price_asof"),current) and active:
             for k in ("price","price_asof","timestamp_quality","quote_quality","price_source","change_pct","volume","turnover","runtime_quote_grade"):
@@ -48,7 +50,7 @@ def project_row(src,registry,e,current,active):
             z["price_origin"]="LIVE_QUOTE"
         for k in ("candidate_lifecycle","candidate_seen_at","candidate_miss_count","signal_id","occurrences","first_seen_at"):
             if k in registry:z[k]=registry[k]
-    fresh=e.fresh(z.get("price_asof"),current) and z.get("quote_quality") not in BAD and z.get("price_origin")!="EOD_RETAINED"
+    fresh=e.number(z.get("price")) is not None and e.number(z.get("price"))>0 and e.fresh(z.get("price_asof"),current) and z.get("quote_quality") not in BAD and z.get("price_origin")!="EOD_RETAINED"
     if not active or not fresh:
         z["quote_quality"]="REST_STALE" if e.number(z.get("price")) is not None else "UNAVAILABLE"
         z["price_origin"]="EOD_RETAINED" if not active else "STALE_REFERENCE"
@@ -56,12 +58,15 @@ def project_row(src,registry,e,current,active):
         z.update(registry)
         z.update(venue="NXT",candidate_pool_group="FOCUS",entry_eligible=True,display_state="ACTION",price_origin="LIVE_QUOTE")
         return z
-    explicit_reject=src.get("classification")=="REJECT" or bool(registry and registry.get("classification")=="REJECT")
+    explicit_reject=src.get("classification")=="REJECT" or bool(registry and registry.get("classification")=="REJECT" and active and e.fresh(registry.get("candidate_seen_at"),current,780))
     z.update(classification="REJECT" if explicit_reject else "WATCH",decision="PENDING",data_status="PENDING",
              entry_eligible=False,candidate_pool_group="MONITOR",
              display_state="NEXTDAY_WATCH" if not active else "DATA_HOLD" if not fresh else "WAIT",
              live_board_state="EOD_RETAINED" if not active else "DATA_HOLD" if not fresh else "WATCH",
              candidate_lifecycle="DATA_HOLD" if not active or not fresh else z.get("candidate_lifecycle") or "OBSERVED_UNVERIFIED")
+    if registry and active:
+        for k in ("news_gate","news_source","news_published_at","foreign_net","institution_net","program_net","ls_crosscheck","ls_asof","ls_venue"):
+            if k in registry:z[k]=registry[k]
     z["gate_pending"]=sorted(set(z.get("gate_pending") or [])|{"ENTRY_AUTHORITY_RECONFIRM"})
     gates=dict(z.get("gates") or {})
     gates["ENTRY_AUTHORITY_RECONFIRM"]="PENDING"
@@ -72,12 +77,14 @@ def project_row(src,registry,e,current,active):
 
 def project_board(ops,e,snap,lane,q,lane_rows,session_active):
     now=e.now()
-    active=bool(session_active(e,now) and snap.get("trade_date")==now.date().isoformat() and snap.get("mode")=="LIVE_NXT" and e.fresh(snap.get("captured_at"),now,780))
-    try:
-        registry={(r.get("lane"),r.get("code")):r for _,r in ops.store.active_payloads("NXT",None,10000) if isinstance(r,dict) and r.get("market")=="NXT"}
-    except Exception:
-        registry={}
-    rows=[project_row(r,registry.get((r.get("lane"),r.get("code"))),e,now,active) for r in lane_rows(snap,lane)]
+    active=snapshot_active(snap,e,now,session_active)
+    registry=read_registry(ops,"NXT")
+    discovery=list(lane_rows(snap,lane)) if lane else [r for v in (snap.get("lanes") or {}).values() for r in v]
+    keys={(r.get("lane"),r.get("code")) for r in discovery}
+    for k,r in registry.items():
+        if k not in keys and (lane is None or k[0]==lane or lane=="RS_HANDOFF" and k[0] in ("ASYMMETRIC_RS","CAPITAL_HANDOFF")):
+            discovery.append(dict(r,venue="NXT",native_entry_gate_status="PENDING",proxy_only=True))
+    rows=[project_row(r,registry.get((r.get("lane"),r.get("code"))),e,now,active) for r in discovery]
     focus=[r for r in rows if r["entry_eligible"]]
     monitor=[r for r in rows if not r["entry_eligible"]]
     try:
@@ -87,7 +94,7 @@ def project_board(ops,e,snap,lane,q,lane_rows,session_active):
     native=snap.get("native_minute_series") or {}
     evaluated=native.get("evaluated_count")
     # Coverage is never inferred from a non-empty snapshot; unimplemented lane proof remains pending.
-    lane_complete=bool(lane=="NXT_POST_ACCEL_LANE" and active and snap.get("live_quote_complete") is True and native.get("universe_complete") is True and evaluated==snap.get("authority_total"))
+    lane_complete=bool(lane=="NXT_POST_ACCEL_LANE" and snapshot_ready(snap,e,now,session_active))
     status="READY" if lane_complete else "PENDING"
     return {"market":"NXT","status":status,"rows":(focus+monitor)[offset:offset+limit],"total":len(rows),"offset":offset,
             "focus_total":len(focus),"monitor_total":len(monitor),"registry_total":len(rows),"monitor_rows":monitor[offset:offset+limit],
@@ -99,3 +106,69 @@ def project_board(ops,e,snap,lane,q,lane_rows,session_active):
                     "authority_membership_complete":snap.get("authority_membership_complete"),"live_quote_complete":snap.get("live_quote_complete"),
                     "live_quote_count":snap.get("live_quote_count"),"native_minute_series":native,
                     "lanes":{lane:{"status":status,"observed":len(rows),"prime":len(focus),"evaluated_scope":evaluated if lane=="NXT_POST_ACCEL_LANE" else None,"universe_complete":lane_complete}}}}
+
+
+def read_registry(ops,market):
+    """Read the persistent registry, not the state-refresh lease subset."""
+    try:
+        with ops.store.connect() as c:
+            rows=c.execute("SELECT lane,code,payload FROM candidates WHERE market=? AND active=1",(market,)).fetchall()
+        out={}
+        for r in rows:
+            z=json.loads(r["payload"])
+            if z.get("market")==market and z.get("lane")==r["lane"] and z.get("code")==r["code"]:
+                out[(r["lane"],r["code"])]=z
+        return out
+    except Exception:
+        return {}
+
+def snapshot_active(snap,e,current,session_active):
+    return bool(isinstance(snap,dict) and session_active(e,current) and snap.get("trade_date")==current.date().isoformat() and snap.get("mode")=="LIVE_NXT" and e.fresh(snap.get("captured_at"),current,780))
+
+def snapshot_ready(snap,e,current,session_active):
+    if not snapshot_active(snap,e,current,session_active):return False
+    native=snap.get("native_minute_series") or {}
+    return bool(snap.get("authority_membership_complete") is True and snap.get("live_quote_complete") is True and native.get("universe_complete") is True and native.get("evaluated_count")==snap.get("authority_total"))
+
+def retain_daily_watch(ops,snap):
+    """Persist the last actual daily NXT watch cohort, without claiming final BUY selection."""
+    if snap.get("mode")!="LIVE_NXT" or not snapshot_rows_valid(snap):return
+    day=snap["trade_date"]
+    root=Path(ops.store.path).parent/"nxt_daily_watch"
+    root.mkdir(parents=True,exist_ok=True)
+    rows=[]
+    for r in (snap.get("lanes") or {}).get("NXT_POST_ACCEL_LANE",[]):
+        if r.get("classification")=="REJECT":continue
+        rows.append({"candidate_id":"NXT:"+day+":"+r["code"],"origin_trade_date":day,"code":r["code"],"name":r.get("name"),
+                     "origin_market":"NXT","origin_price":r.get("price"),"origin_price_asof":r.get("price_asof"),
+                     "origin_classification":r.get("classification"),"origin_signal_asof":r.get("signal_asof")})
+    p=root/(day+".json")
+    # A failed/empty partial scan must not replace previously observed candidates.
+    if not rows and p.exists() and (snap.get("native_minute_series") or {}).get("universe_complete") is not True:return
+    tmp=p.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"trade_date":day,"captured_at":snap.get("captured_at"),"selection_status":"WATCH_COHORT_NOT_FINAL_BUY_SELECTION","rows":rows},ensure_ascii=False),encoding="utf-8")
+    os.replace(tmp,p)
+
+def nextday_watch(ops,e,current):
+    """No cross-venue price replacement; prior cohort fixed, current evidence separate."""
+    day=e.last_closed_session(current)
+    if not day or day==current.date().isoformat():
+        return {"status":"PENDING","reason":"PREVIOUS_TRADING_DAY_UNVERIFIED","rows":[]}
+    try:
+        p=Path(ops.store.path).parent/"nxt_daily_watch"/(day+".json")
+        cohort=json.loads(p.read_text(encoding="utf-8"))
+        if cohort.get("trade_date")!=day:raise ValueError("WRONG_DATE")
+    except Exception:
+        return {"status":"PENDING","reason":"PREVIOUS_NXT_COHORT_UNAVAILABLE","origin_trade_date":day,"rows":[]}
+    rows=[]
+    registry=read_registry(ops,"KRX")
+    for old in cohort.get("rows") or []:
+        z=dict(old,decision="WAIT",data_status="PENDING",current_market="KRX",current_price=None,current_price_asof=None)
+        matches=[r for (_,c),r in registry.items() if c==old.get("code") and e.fresh(r.get("price_asof"),current) and r.get("timestamp_quality")=="EXCHANGE_TIMESTAMP" and r.get("quote_quality") not in BAD]
+        if matches:
+            r=max(matches,key=lambda r:e.dt(r.get("price_asof")))
+            z.update(current_price=r.get("price"),current_price_asof=r.get("price_asof"))
+        # A separately verified final selection and next-day strategy gate are required for BUY.
+        rows.append(z)
+    return {"status":"PENDING","reason":"EOD_FINAL_SELECTION_AND_NEXTDAY_ENTRY_GATE_REQUIRED",
+            "origin_trade_date":day,"captured_at":cohort.get("captured_at"),"selection_status":cohort.get("selection_status"),"rows":rows}

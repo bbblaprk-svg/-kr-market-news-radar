@@ -444,7 +444,7 @@ def apply(e):
             self.runtime["nxt_r8_error"]=type(exc).__name__
         snap=_read_snapshot(self)
         self.runtime["nxt_r8"]={
-            "version":VERSION,"status":"READY" if isinstance(snap,dict) else "PENDING",
+            "version":VERSION,"status":"PENDING" if not isinstance(snap,dict) or not _session_active(e,t) or snap.get("trade_date")!=t.date().isoformat() or not e.fresh(snap.get("captured_at"),t,780) or snap.get("live_quote_complete") is not True or (snap.get("native_minute_series") or {}).get("universe_complete") is not True else "READY",
             "mode":snap.get("mode") if isinstance(snap,dict) else "UNAVAILABLE",
             "captured_at":snap.get("captured_at") if isinstance(snap,dict) else None,
             "authority_total":snap.get("authority_total") if isinstance(snap,dict) else 0,

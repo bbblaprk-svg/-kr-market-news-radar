@@ -28,10 +28,10 @@ from urllib.parse import parse_qs, urlparse
 
 try:
     from . import nxt_lane_repair_r8_3 as _r83
-    from .nxt_evidence_contract import project_board, snapshot_rows_valid
+    from .nxt_evidence_contract import project_board, snapshot_rows_valid, snapshot_ready, retain_daily_watch, nextday_watch
 except ImportError:
     import nxt_lane_repair_r8_3 as _r83
-    from nxt_evidence_contract import project_board, snapshot_rows_valid
+    from nxt_evidence_contract import project_board, snapshot_rows_valid, snapshot_ready, retain_daily_watch, nextday_watch
 
 _r82 = _r83._r82
 _r81 = _r82._r81
@@ -235,12 +235,17 @@ def _build_snapshot_r831(self, e, current, recovery=False):
     snap["version"] = VERSION
     snap["startup_safe"] = True
     snap["visibility_contract_version"] = VERSION
+    snap["reference_manifest_trade_date"]=snap.get("trade_date")
+    if not recovery and snap.get("live_quote_count",0)>0:
+        snap["trade_date"]=current.date().isoformat()
     _r83._assign_pool_groups(snap)
     ok,reason=_snapshot_is_safe(snap)
     if not ok:
         self._nxt_r8_snapshot_reject_reason=reason
         return None
     _write_snapshot(self, snap)
+    try:retain_daily_watch(self,snap)
+    except Exception as exc:self.runtime["nxt_daily_watch_error"]=type(exc).__name__
     return snap
 
 
@@ -324,7 +329,7 @@ def apply(e):
             self.runtime = dict(self.runtime or {})
             self.runtime["nxt_r8"] = {
                 "version": VERSION,
-                "status": "READY" if isinstance(snap, dict) else "PENDING",
+                "status": "READY" if snapshot_ready(snap,e,e.now(),_r8._session_active) else "PENDING",
                 "mode": snap.get("mode") if isinstance(snap, dict) else "STARTUP_PENDING_NONBLOCKING",
                 "captured_at": snap.get("captured_at") if isinstance(snap, dict) else None,
                 "authority_total": snap.get("authority_total") if isinstance(snap, dict) else 0,
@@ -347,12 +352,12 @@ def apply(e):
             lane = (q.get("lane") or [None])[0]
             kind = u.path.rsplit("/", 1)[-1]
 
-            if market == "NXT" and kind == "board" and lane in SUPPORTED:
+            if kind == "nxt-nextday":
+                return 200,e.clean(nextday_watch(self,e,e.now()))
+            if market == "NXT" and kind == "board" and (lane is None or lane in SUPPORTED):
                 snap = _compat_read_snapshot(self)
                 if not isinstance(snap, dict):
-                    return _fast_pending_board(e, self, raw_path, lane)
-
-            if market == "NXT" and kind == "board" and lane in SUPPORTED:
+                    snap={"lanes":{},"mode":"STARTUP_PENDING_NONBLOCKING","source_errors":[getattr(self,"_nxt_r8_snapshot_reject_reason","SNAPSHOT_UNAVAILABLE")]}
                 return 200,e.clean(project_board(self,e,snap,lane,q,_r8._lane_rows,_r8._session_active))
             status, payload = base_api(self, raw_path)
             if kind == "status" and isinstance(payload, dict):
@@ -360,7 +365,7 @@ def apply(e):
                 payload = dict(payload)
                 payload["nxt_r8"] = {
                     "version": VERSION,
-                    "status": "READY" if isinstance(snap, dict) else "PENDING",
+                    "status": "READY" if snapshot_ready(snap,e,e.now(),_r8._session_active) else "PENDING",
                     "mode": snap.get("mode") if isinstance(snap, dict) else "STARTUP_PENDING_NONBLOCKING",
                     "captured_at": snap.get("captured_at") if isinstance(snap, dict) else None,
                     "authority_total": snap.get("authority_total") if isinstance(snap, dict) else 0,
