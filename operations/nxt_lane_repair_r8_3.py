@@ -31,7 +31,7 @@ CONCRETE_LANES = (
 
 
 def _pool_group(row):
-    return "MONITOR" if str((row or {}).get("classification") or "") == "REJECT" else "FOCUS"
+    return "FOCUS" if (row or {}).get("classification") in ("ARMED","PRIME","PRE_EXPLOSION_ARMED") and (row or {}).get("proxy_only") is not True and (row or {}).get("native_entry_gate_status")=="PASS" and (row or {}).get("decision") not in (None,"PENDING","PREDICTION_ONLY") else "MONITOR"
 
 
 def _assign_pool_groups(snap):
@@ -65,7 +65,6 @@ def _build_snapshot_r83(self, e, current, recovery=False):
         return snap
     snap["version"] = VERSION
     _assign_pool_groups(snap)
-    _save_snapshot(self, snap)
     return snap
 
 
@@ -93,7 +92,7 @@ def patch_dashboard_file(path):
     old = "else{source=source.filter(r=>r.candidate_pool_group==='FOCUS');}}"
     new = (
         "else{source=source.filter(r=>market==='NXT'?"
-        "((r.candidate_pool_group||(r.classification==='REJECT'?'MONITOR':'FOCUS'))==='FOCUS'):"
+        "((r.candidate_pool_group||'MONITOR')==='FOCUS'):"
         "r.candidate_pool_group==='FOCUS');}}"
     )
     if s.count(old) != 1:
@@ -125,18 +124,18 @@ def selftest():
             ],
             "HVTB_V1_6": [
                 {"code": "C", "classification": "ARMED",
-                 "native_entry_gate_status": "PASS"},
+                 "native_entry_gate_status": "PASS", "decision":"ARMED"},
             ],
         }
     }
     _assign_pool_groups(snap)
     a, b = snap["lanes"]["NXT_POST_ACCEL_LANE"]
     c = snap["lanes"]["HVTB_V1_6"][0]
-    assert a["candidate_pool_group"] == "FOCUS"
+    assert a["candidate_pool_group"] == "MONITOR"
     assert b["candidate_pool_group"] == "MONITOR"
     assert c["candidate_pool_group"] == "FOCUS"
     assert snap["visibility_contract_counts"]["NXT_POST_ACCEL_LANE"] == {
-        "rows": 2, "focus": 1, "monitor": 1
+        "rows": 2, "focus": 0, "monitor": 2
     }
     assert VERSION == "NXT_LANE_REPAIR_R8_3_20261128"
     return "NXT_LANE_REPAIR_R8_3_SELFTEST_PASS"

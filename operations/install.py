@@ -184,6 +184,11 @@ if __name__=='__main__':
     nxt_ui_status=_nxt_r8_patch_dashboard(ops_root / "dashboard.html")
     print("NXT_LANE_REPAIR_R8_3_1_UI", nxt_ui_status)
     print("NXT_LANE_REPAIR_R8_3_1_SELFTEST", _nxt_r8_selftest())
+    # Run broker-independent evidence tests against the composed source.
+    import unittest
+    sys.path.insert(0,str(ops_root.parent))
+    result=unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.loadTestsFromName("operations.test_candidate_integrity"))
+    if not result.wasSuccessful():raise RuntimeError("NXT_EVIDENCE_CONTRACT_TEST_FAILED")
 
     resource_status=_runtime_resource_guard_patch_all(Path("/app"))
     print("RUNTIME_RESOURCE_GUARD_R2", resource_status)

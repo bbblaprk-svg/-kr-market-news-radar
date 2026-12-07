@@ -305,7 +305,8 @@ class EngineTests(unittest.TestCase):
         reopened=Store(self.store.path);reopened.reconcile('KRX',r['lane'],[self.evaluate()],True,AT)
         self.assertEqual(reopened.records('events','KRX')['total'],1)
         reopened.reconcile('KRX',r['lane'],[],False,AT+timedelta(minutes=1))
-        self.assertEqual(reopened.records('events','KRX')['total'],1)
+        self.assertEqual(reopened.records('events','KRX')['total'],2)
+        self.assertEqual(reopened.records('events','KRX')['rows'][0]['event'],'DATA_HOLD')
         self.assertEqual(reopened.records('candidates','KRX')['rows'][0]['payload']['decision'],'PENDING')
         for n in range(2,5):
             reopened.reconcile('KRX',r['lane'],[],True,AT+timedelta(minutes=n))
@@ -324,8 +325,8 @@ class EngineTests(unittest.TestCase):
             self.store.reconcile('KRX',r['lane'],[],{r['code']},AT+timedelta(minutes=n))
         self.assertEqual(self.store.records('candidates','KRX')['total'],0)
     def test_more_than_two_hundred_events_retained(self):
-        for i in range(251):
-            r=self.evaluate(code=str(i).zfill(6));self.store.reconcile('KRX',r['lane'],[r],False,AT)
+        rows=[self.evaluate(code=str(i).zfill(6)) for i in range(251)]
+        self.store.reconcile('KRX',rows[0]['lane'],rows,False,AT)
         page=self.store.records('events','KRX',200,200);self.assertEqual(page['total'],251);self.assertEqual(len(page['rows']),51)
     def test_sampled_outcomes_after_signal_only(self):
         r=self.evaluate();self.store.reconcile('KRX',r['lane'],[r],True,AT)
@@ -804,7 +805,7 @@ class IntegrityPersistenceTests(unittest.TestCase):
         self.assertEqual(v['rows'][0]['candidate_lifecycle'],'DATA_HOLD')
         ev=self.store.records('events','KRX')['rows']
         self.assertFalse(any(e['event']=='EXIT' for e in ev))
-        self.assertEqual(sum(e['event']=='DATA_HOLD' for e in ev),0)
+        self.assertEqual(sum(e['event']=='DATA_HOLD' for e in ev),1)
     def test_proven_complete_code_may_exit_but_other_code_cannot(self):
         for code in ('005930','0120G0'):
             self.store.reconcile('KRX','RE_EXPLOSION_25',[self.row(code=code)],False,AT)

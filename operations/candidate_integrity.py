@@ -64,7 +64,6 @@ def data_hold(prior: Mapping[str, Any], *, at: str,
     Recovery proof and genuine price invalidations are handled separately.
     """
     p = dict(prior)
-    already_held = p.get('candidate_lifecycle') == 'DATA_HOLD'
     p['prior_verified_classification'] = p.get('prior_verified_classification') or p.get('classification')
     p['prior_verified_decision'] = p.get('prior_verified_decision') or p.get('decision')
     p['classification'] = 'WATCH'
@@ -111,6 +110,17 @@ def empty_lane_message(market: str, lane: str, scan: Mapping[str, Any]) -> str:
     return '검증 완료 · 현재 조건 충족 후보 0건'
 
 
+def native_nxt_timestamp(value):
+    """Normalize only the native NXT minute-series clock, never REST request timestamps."""
+    from datetime import timezone, timedelta
+    try:
+        if not isinstance(value,str) or 'T' not in value:return None
+        at=datetime.fromisoformat(value.replace('Z','+00:00'))
+        if at.tzinfo is None:at=at.replace(tzinfo=timezone(timedelta(hours=9)))
+        return at.isoformat(timespec='seconds')
+    except (TypeError,ValueError,OverflowError):return None
+
+
 def native_nxt_minute_proven(row: Mapping[str, Any], current: datetime,
                              max_age_seconds: int = 1200) -> bool:
     """Proof of a *recent native NXT minute-series re-evaluation*.
@@ -123,15 +133,11 @@ def native_nxt_minute_proven(row: Mapping[str, Any], current: datetime,
     if not isinstance(row, Mapping) or current.tzinfo is None:
         return False
     try:
-        from datetime import timezone, timedelta
-        stamp = row.get('nxt_last_at')
-        if not isinstance(stamp, str) or not stamp.strip():
-            return False
-        at = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
-        if at.tzinfo is None:
-            at = at.replace(tzinfo=timezone(timedelta(hours=9)))
+        stamp=native_nxt_timestamp(row.get('nxt_last_at'))
+        if stamp is None:return False
+        at=datetime.fromisoformat(stamp)
         age = (current - at).total_seconds()
-        if age < -5 or age > max_age_seconds:
+        if age < -5 or age > max_age_seconds or at.astimezone(current.tzinfo).date()!=current.date():
             return False
         if str(row.get('venue') or '') != 'NXT':
             return False
@@ -140,3 +146,21 @@ def native_nxt_minute_proven(row: Mapping[str, Any], current: datetime,
                 float(row.get('nxt_recent60_count') or 0) >= 60)
     except (ValueError, TypeError, OverflowError):
         return False
+
+
+def evaluation_proven(scope, code):
+    if scope is True:return True
+    if isinstance(scope,dict):return bool(scope.get(code))
+    return isinstance(scope,(set,frozenset)) and code in scope
+
+def miss_proof(scope, code):
+    return str(scope[code]) if isinstance(scope,dict) and scope.get(code) else None
+
+def lifecycle_event(old, prior, row, source_proven, changed):
+    if not old:return 'NEW' if source_proven else 'OBSERVED'
+    if source_proven:
+        if not old['active']:return 'REENTER' if old['occurrences'] else 'NEW'
+        if not old['occurrences']:return 'NEW'
+        if row['classification']=='REJECT' and prior.get('classification')!='REJECT':return 'INVALIDATED'
+        if prior.get('candidate_stale') is True:return 'REENTER'
+    return 'CHANGE' if changed else 'HOLD'
