@@ -1,0 +1,41 @@
+name: Package verified NXT upload files
+on:
+  push:
+    branches: ['package/nxt-integrity-65339a1']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 65339a1a4aeddc8a30ba9a5598e8c4e8fb6ad108
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Package exactly the tested changed files
+        run: |
+          python - <<'PY'
+          import subprocess, zipfile, hashlib, pathlib
+          base='80970eadd4cca58e88a05f9747e20bf5e8df9ac6'
+          head='65339a1a4aeddc8a30ba9a5598e8c4e8fb6ad108'
+          assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==head
+          paths=subprocess.check_output(['git','diff','--name-only','-z',base,head]).decode().split('\0')
+          paths=[p for p in paths if p]
+          assert len(paths)==17, paths
+          out=pathlib.Path('/tmp/nxt-upload')
+          out.mkdir(exist_ok=True)
+          with zipfile.ZipFile(out/'KRX_NXT_65339a1_UPLOAD.zip','w',zipfile.ZIP_DEFLATED) as z:
+              for p in paths:
+                  data=subprocess.check_output(['git','show',head+':'+p])
+                  z.writestr(p,data)
+                  print(hashlib.sha256(data).hexdigest(),p)
+          with zipfile.ZipFile(out/'KRX_NXT_65339a1_UPLOAD.zip') as z:
+              assert z.testzip() is None and set(z.namelist())==set(paths)
+          print('PACKAGE_VERIFIED: 17 files, immutable tested commit',head)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KRX_NXT_65339a1_UPLOAD
+          path: /tmp/nxt-upload/KRX_NXT_65339a1_UPLOAD.zip
+          retention-days: 30
