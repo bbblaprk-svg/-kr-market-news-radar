@@ -99,3 +99,37 @@ class NxtEvidenceContractTests(unittest.TestCase):
         z=_enforce_row(row,f,current)
         self.assertEqual(z["gates"]["NO_CHASE"],"PENDING")
         self.assertEqual(z["classification"],"WATCH")
+
+    def test_distinct_source_proof_not_wall_clock_retries(self):
+        import tempfile
+        from datetime import timedelta
+        from pathlib import Path
+        from . import engine as e
+        now=e.dt("2026-11-27T18:00:00+09:00")
+        with tempfile.TemporaryDirectory() as td:
+            store=e.Store(Path(td)/"db.sqlite")
+            row={"market":"NXT","lane":"NXT_POST_ACCEL_LANE","code":"005930","name":"test","classification":"WATCH","decision":"PENDING","gate_pending":[]}
+            store.reconcile("NXT",row["lane"],[row],{"005930":"a"},now)
+            for i in range(1,4):store.reconcile("NXT",row["lane"],[],{"005930":"b"},now+timedelta(minutes=i))
+            r=store.records("candidates","NXT")["rows"][0]["payload"]
+            self.assertEqual(r["candidate_miss_count"],1)
+            store.reconcile("NXT",row["lane"],[],{"005930":"c"},now+timedelta(minutes=4))
+            store.reconcile("NXT",row["lane"],[],{"005930":"d"},now+timedelta(minutes=5))
+            self.assertEqual(store.records("candidates","NXT")["total"],0)
+            event=store.records("events","NXT")["rows"][0]
+            self.assertEqual(event["event"],"EXIT")
+            self.assertEqual(event["payload"]["candidate_miss_count"],3)
+    def test_registry_observed_is_not_new_until_verified(self):
+        import tempfile
+        from pathlib import Path
+        from . import engine as e
+        now=e.dt("2026-11-27T18:00:00+09:00")
+        with tempfile.TemporaryDirectory() as td:
+            store=e.Store(Path(td)/"db.sqlite")
+            row={"market":"NXT","lane":"NXT_POST_ACCEL_LANE","code":"005930","name":"test","classification":"WATCH","decision":"PENDING","gate_pending":[]}
+            store.reconcile("NXT",row["lane"],[dict(row)],set(),now)
+            self.assertEqual(store.records("events","NXT")["rows"][0]["event"],"OBSERVED")
+            self.assertEqual(store.records("candidates","NXT")["rows"][0]["occurrences"],0)
+            store.reconcile("NXT",row["lane"],[dict(row)],{"005930":"a"},now)
+            self.assertEqual(store.records("events","NXT")["rows"][0]["event"],"NEW")
+            self.assertEqual(store.records("candidates","NXT")["rows"][0]["occurrences"],1)

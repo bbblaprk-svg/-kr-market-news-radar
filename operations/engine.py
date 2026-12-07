@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 from .trading_calendar import recent_sessions, last_closed_session, is_snapshot_session
 from .universe_audit import classify_window, universe_membership_audit
 from .candidate_integrity import verified_scope, data_hold, native_nxt_minute_proven
+from .candidate_integrity import evaluation_proven, miss_proof, lifecycle_event
 
 VERSION = 'KRX_NXT_OPERATIONS_V9_STORAGE_GUARDED'
 KST = timezone(timedelta(hours=9))
@@ -662,7 +663,7 @@ class Store:
     def _event_snapshot(row):
         """Compact event payload: retain decision evidence without duplicating full candidate blobs."""
         keep=('code','name','market','lane','classification','decision','data_status','price','change_pct',
-              'price_asof','signal_asof','upstream_state','candidate_lifecycle','candidate_miss_count',
+              'price_asof','signal_asof','upstream_state','candidate_lifecycle','candidate_miss_count','candidate_last_miss_proof',
               'gate_failures','gate_pending','rr','entry_price','stop_price','target_price','no_chase',
               'spike_date','spike_age','re25_setup_state','re25_runtime_state','runtime_lane_state',
               'runtime_upstream_state','expansion_phase','occurred_at','first_seen_at','last_seen_at')
@@ -752,8 +753,7 @@ class Store:
                                'rearm_watch_volume_velocity','rearm_confirmed_at',
                                'rearm_prev_volume','rearm_prev_at','rearm_prev_volume_velocity'):
                         if rk in prev:row[rk]=prev[rk]
-                source_proven=(complete is True or
-                               (isinstance(complete,set) and row['code'] in complete))
+                source_proven=evaluation_proven(complete,row['code'])
                 if old and not old['active'] and not source_proven:
                     # A previously closed episode cannot be reopened by an
                     # unverified observation (even if an old upstream cache repeats it).
@@ -768,18 +768,19 @@ class Store:
                            candidate_miss_count=0 if source_proven else int(prev.get('candidate_miss_count') or 0),
                            candidate_stale=False if source_proven else (prev.get('candidate_stale') is True),
                            candidate_last_miss_at=None if source_proven else prev.get('candidate_last_miss_at'),
+                           candidate_last_miss_proof=None if source_proven else prev.get('candidate_last_miss_proof'),
                            candidate_lifecycle='CONFIRMED_THIS_CYCLE' if source_proven else 'OBSERVED_UNVERIFIED')
                 state_keys=('classification','decision','upstream_state','gate_failures','gate_pending','spike_date',
                             're25_runtime_state','candidate_stale')
                 changed=any(prev.get(k)!=row.get(k) for k in state_keys)
-                event='NEW' if not old or not old['active'] else ('EXIT' if source_proven and row['classification']=='REJECT' and prev.get('classification')!='REJECT'
-                       else 'REENTER' if source_proven and prev.get('candidate_stale') is True else 'CHANGE' if changed else 'HOLD')
+                event=lifecycle_event(old,prev,row,source_proven,changed)
                 occ=(old['occurrences'] if old else 0)+(event in ('NEW','REENTER'))
                 row.update(first_seen_at=old['first_at'] if old else at,
                            occurred_at=at if source_proven and (changed or event in ('NEW','REENTER')) else prev.get('occurred_at',at),
                            last_seen_at=at,occurrences=occ)
                 sid=old['signal_id'] if old else None
-                if row['classification']=='PRIME' and (not old or not old['active'] or prev.get('classification')!='PRIME'):
+                existing_signal=c.execute('SELECT status FROM outcomes WHERE id=?',(sid,)).fetchone() if sid else None
+                if row['classification']=='PRIME' and (not old or not old['active'] or prev.get('classification')!='PRIME') and not (old and old['active'] and existing_signal and existing_signal['status']=='TRACKING_SIGNAL'):
                     sid=key+':'+at
                     c.execute('INSERT OR IGNORE INTO outcomes(id,market,lane,code,name,entry_at,entry_price,stop,target,mfe,mae,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                               (sid,market,lane,row['code'],row['name'],at,row['entry_price'],row['stop_price'],row['target_price'],0,0,'TRACKING_SIGNAL'))
@@ -794,35 +795,41 @@ class Store:
             for key,old in previous.items():
                 if key in seen:continue
                 p=json.loads(old['payload'])
-                fully_evaluated=(complete is True) or (isinstance(complete,set) and old['code'] in complete)
+                fully_evaluated=evaluation_proven(complete,old['code'])
                 if not fully_evaluated:
                     # Cannot equate missing provider/market evidence with a losing setup.
+                    was=p.get('candidate_lifecycle')
                     p=data_hold(p,at=at,reason='SOURCE_INCOMPLETE')
                     # Do not advance candidate last_at on a missing feed: old watch
                     # entries must not outrank genuinely refreshed stocks.
                     c.execute('UPDATE candidates SET payload=? WHERE key=?',
                               (json.dumps(clean(p),ensure_ascii=False),key))
+                    if was!=p.get('candidate_lifecycle'):
+                        c.execute('INSERT INTO events(at,market,lane,code,name,event,reason,payload) VALUES(?,?,?,?,?,?,?,?)',(at,market,lane,p['code'],p['name'],'DATA_HOLD','SOURCE_INCOMPLETE',json.dumps(self._event_snapshot(p),ensure_ascii=False)))
                     continue
                 # A true missing confirmation must be tied to a completed
                 # per-stock evaluation proof. Three separate verified cycles
                 # are required before a normal EXIT; source outages do not count.
                 previous_miss_at=dt(p.get('candidate_last_miss_at'))
                 scan_at=dt(at)
-                distinct=not (previous_miss_at and scan_at and scan_at<=previous_miss_at)
+                proof=miss_proof(complete,old['code'])
+                distinct=not (previous_miss_at and scan_at and scan_at<=previous_miss_at) and not (proof and proof==p.get('candidate_last_miss_proof'))
                 missed=min(max_misses,int(p.get('candidate_miss_count') or 0)+(1 if distinct else 0))
                 if missed<max_misses:
                     p.update(classification='WATCH',decision='PENDING',data_status='PENDING',
                              candidate_miss_count=missed,candidate_stale=False,
                              candidate_last_miss_at=at if distinct else p.get('candidate_last_miss_at'),
+                             candidate_last_miss_proof=proof if distinct else p.get('candidate_last_miss_proof'),
                              candidate_lifecycle='VERIFIED_MISS_'+str(missed),
                              gate_pending=sorted(set(list(p.get('gate_pending') or [])+['CONFIRMED_RESCAN_NOT_SELECTED'])))
                     c.execute('UPDATE candidates SET payload=?,last_at=? WHERE key=?',
                               (json.dumps(clean(p),ensure_ascii=False),at,key))
                     continue
-                c.execute('UPDATE candidates SET active=0,last_at=? WHERE key=?',(at,key))
+                p.update(classification='WATCH',decision='CANCEL',data_status='READY',candidate_miss_count=missed,candidate_stale=True,candidate_last_miss_at=at,candidate_last_miss_proof=proof,candidate_lifecycle='EXITED_VERIFIED')
+                c.execute('UPDATE candidates SET active=0,last_at=?,payload=? WHERE key=?',(at,json.dumps(clean(p),ensure_ascii=False),key))
                 c.execute('INSERT INTO events(at,market,lane,code,name,event,reason,payload) VALUES(?,?,?,?,?,?,?,?)',
                           (at,market,lane,p['code'],p['name'],'EXIT',
-                           'VERIFIED_CODE_NOT_SELECTED_3_CYCLES',json.dumps(self._event_snapshot(p),ensure_ascii=False)))
+                           'VERIFIED_CODE_NOT_SELECTED_'+str(max_misses)+'_CYCLES',json.dumps(self._event_snapshot(p),ensure_ascii=False)))
     def track(self,market,quotes,current):
         with self.connect() as c:
             for r in c.execute("SELECT * FROM outcomes WHERE market=? AND status='TRACKING_SIGNAL'",(market,)).fetchall():
@@ -1207,7 +1214,7 @@ class Operations:
                 re25_evaluated_codes=set()  # audited per-stock verified completed 6-session windows
                 alpha_obj=self.local('alpha',market)
                 # A stock-market name such as KOSPI does not constitute a venue tag.
-                alpha={code(r):dict(r,timestamp_kst=pick(r,'timestamp_kst','source_timestamp') or alpha_obj.get('timestamp_kst')) for key in ('sector_live_pool','live_pool','top_watch','top_final') for r in alpha_obj.get(key,[]) if isinstance(r,dict) and (venue(r) or venue(alpha_obj))==market}
+                alpha={code(r):dict(r,venue=market,timestamp_kst=pick(r,'timestamp_kst','source_timestamp') or alpha_obj.get('timestamp_kst')) for key in ('sector_live_pool','live_pool','top_watch','top_final') for r in alpha_obj.get(key,[]) if isinstance(r,dict) and (venue(r) or venue(alpha_obj))==market}
                 velocities=self.store.observe(market,rows,current);lanes={k:[] for k in LANES}
                 if market=='KRX':
                     uncapped=self.local('v17_all',rows,hist,current)
@@ -1334,7 +1341,7 @@ class Operations:
                             source_complete=bool(complete and len(re25_reference_window)==6),
                             last_close=global_history_latest,expected_close=expected_daily,
                             reason='KRX_SIX_SESSION_KIS_LS_VERIFIED') if market=='KRX' else None
-                        lane_complete=set(evidence.evaluated_codes) if evidence and evidence.source_complete else set()
+                        lane_complete={c:str(expected_daily)+'|'+str(qmap[c].get('source_timestamp')) for c in evidence.evaluated_codes if c in qmap and fresh(qmap[c].get('source_timestamp'),current) and qmap[c].get('quality') not in ('STALE','EXPIRED','REST_STALE')} if evidence and evidence.source_complete else {}
                     else:
                         # Per-lane confirmation is scoped to symbols actually evaluated by
                         # the producer this cycle.  A partial producer must not be treated
@@ -1342,7 +1349,7 @@ class Operations:
                         if lane=='V17_ACTION_PRE':
                             ready=set(upstream.get('evaluated_codes',[])) if fresh(upstream.get('generated_at'),current,1200) else set()
                         elif lane=='CAPITAL_HANDOFF':
-                            ready=(set(fm.get('evaluated_codes') or []) or set(fmrows)) if fresh(fm.get('generated_at'),current,1200) else set()
+                            ready=set(fm.get('evaluated_codes') or []) if market=='KRX' and fresh(fm.get('generated_at'),current,1200) else {c for c,z in alpha.items() if market=='NXT' and fresh(pick(z,'source_timestamp','timestamp_kst','price_asof'),current,1200) and tri(z.get('capital_handoff_confirmed')) is not None}
                         elif lane=='NXT_POST_ACCEL_LANE':
                             # integration.nxt() has source_asof=None by design;
                             # use native per-stock minute-series timestamps and
@@ -1355,13 +1362,20 @@ class Operations:
                             ready={c for c,z in alpha.items() if fresh(pick(z,'source_timestamp','timestamp_kst','price_asof'),current,1200)}
                         else:
                             ready=set()
-                        lane_complete=ready if complete and applicable else set()
+                        # CANDIDATE_VISIBILITY_REPAIR_R5: immutable per-symbol source proof.
+                        lane_complete={}
+                        if applicable:
+                            for c in set(ready)&set(qmap):
+                                q=qmap[c]
+                                if not fresh(q.get('source_timestamp'),current) or q.get('quality') in ('STALE','EXPIRED','REST_STALE'):continue
+                                source_at=(nxtrows.get(c,{}).get('nxt_last_at') if lane=='NXT_POST_ACCEL_LANE' else upstream.get('generated_at') if lane=='V17_ACTION_PRE' else fm.get('generated_at') if lane=='CAPITAL_HANDOFF' and market=='KRX' else pick(alpha.get(c,{}),'source_timestamp','timestamp_kst','price_asof'))
+                                if source_at:lane_complete[c]=str(source_at)
                     self.store.reconcile(market,lane,data,lane_complete,current)
-                    proof_count=len(lane_complete) if isinstance(lane_complete,set) else (len(rows) if lane_complete is True else 0)
+                    proof_count=len(lane_complete) if isinstance(lane_complete,(set,dict)) else (len(rows) if lane_complete is True else 0)
                     lane_runtime_meta[lane]={
                         'observed':len(data),
                         'status':'READY' if applicable and proof_count>0 else ('NOT_APPLICABLE' if not applicable else 'PENDING'),
-                        'prime':sum(z['classification']=='PRIME' for z in data),
+                        'prime':sum(z['classification']=='PRIME' and z.get('decision')=='PRIME' and evaluation_proven(lane_complete,z['code']) for z in data),
                         'evaluated_scope':proof_count,
                         'universe_complete':bool(proof_count==len(rows) and len(rows)>0),
                     }

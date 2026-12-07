@@ -139,3 +139,21 @@ def native_nxt_minute_proven(row: Mapping[str, Any], current: datetime,
                 float(row.get('nxt_recent60_count') or 0) >= 60)
     except (ValueError, TypeError, OverflowError):
         return False
+
+
+def evaluation_proven(scope, code):
+    if scope is True:return True
+    if isinstance(scope,dict):return bool(scope.get(code))
+    return isinstance(scope,(set,frozenset)) and code in scope
+
+def miss_proof(scope, code):
+    return str(scope[code]) if isinstance(scope,dict) and scope.get(code) else None
+
+def lifecycle_event(old, prior, row, source_proven, changed):
+    if not old:return 'NEW' if source_proven else 'OBSERVED'
+    if source_proven:
+        if not old['active']:return 'REENTER' if old['occurrences'] else 'NEW'
+        if not old['occurrences']:return 'NEW'
+        if row['classification']=='REJECT' and prior.get('classification')!='REJECT':return 'INVALIDATED'
+        if prior.get('candidate_stale') is True:return 'REENTER'
+    return 'CHANGE' if changed else 'HOLD'
