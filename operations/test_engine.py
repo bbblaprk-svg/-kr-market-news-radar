@@ -325,8 +325,8 @@ class EngineTests(unittest.TestCase):
             self.store.reconcile('KRX',r['lane'],[],{r['code']},AT+timedelta(minutes=n))
         self.assertEqual(self.store.records('candidates','KRX')['total'],0)
     def test_more_than_two_hundred_events_retained(self):
-        for i in range(251):
-            r=self.evaluate(code=str(i).zfill(6));self.store.reconcile('KRX',r['lane'],[r],False,AT)
+        rows=[self.evaluate(code=str(i).zfill(6)) for i in range(251)]
+        self.store.reconcile('KRX',rows[0]['lane'],rows,False,AT)
         page=self.store.records('events','KRX',200,200);self.assertEqual(page['total'],251);self.assertEqual(len(page['rows']),51)
     def test_sampled_outcomes_after_signal_only(self):
         r=self.evaluate();self.store.reconcile('KRX',r['lane'],[r],True,AT)
