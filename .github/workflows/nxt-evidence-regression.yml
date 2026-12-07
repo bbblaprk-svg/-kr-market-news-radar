@@ -1,0 +1,72 @@
+name: NXT evidence regression
+on:
+  push:
+    branches: ['fix/nxt-evidence-integrity-20261208']
+  pull_request:
+    branches: [main]
+    paths:
+      - 'operations/**'
+      - '.github/workflows/nxt-evidence-regression.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install offline test dependencies
+        run: python -m pip install --disable-pip-version-check numpy pandas requests websocket-client 'psycopg[binary]'
+      - name: Compile and test original source
+        run: |
+          python -m compileall -q operations
+          python -m unittest operations.test_engine operations.test_v41 operations.test_candidate_integrity -v
+      - name: Compose actual dashboard and apply build-time engine patches in disposable checkout
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from operations.apply_candidate_visibility_repair_r5 import patch_all
+          from operations.apply_limit_attack_live_v1 import patch_all as limit_patch
+          from operations.runtime_hotfix_v10 import compose_dashboard_file, dashboard_composition_selftest
+          from operations.nxt_lane_repair_r8_3_1 import patch_dashboard_file, selftest
+          root=Path("operations")
+          print(patch_all(root))
+          limit_patch(root)
+          print(dashboard_composition_selftest())
+          print(compose_dashboard_file(root/"dashboard.html"))
+          print(patch_dashboard_file(root/"dashboard.html"))
+          print(selftest())
+          html=(root/"dashboard.html").read_text(encoding="utf-8")
+          Path("/tmp/ops-dashboard.js").write_text(html.split("<script>",1)[1].split("</script>",1)[0],encoding="utf-8")
+          PY
+          node --check /tmp/ops-dashboard.js
+          python -m compileall -q operations
+          python -m unittest operations.test_candidate_integrity -v
+      - name: Validate deployed registry override and NXT API patch chain
+        run: |
+          python - <<'PY'
+          import tempfile, unittest
+          from datetime import datetime
+          from pathlib import Path
+          from operations import engine
+          from operations.runtime_hotfix_v10 import _install_candidate_lifecycle
+          from operations.nxt_lane_repair_r8_3_1 import apply
+          _install_candidate_lifecycle(engine)
+          apply(engine)
+          suite=unittest.defaultTestLoader.loadTestsFromName("operations.test_candidate_integrity")
+          assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
+          with tempfile.TemporaryDirectory() as td:
+              ops=engine.Operations(td,history_path=Path(td)/"missing.db",fetch=lambda url: (_ for _ in ()).throw(AssertionError("unexpected network")))
+              code,board=ops.api("/api/operations/board?market=NXT&lane=NXT_POST_ACCEL_LANE")
+              assert code==200 and board["status"]=="PENDING" and board["focus_total"]==0
+              code,board=ops.api("/api/operations/nxt-nextday")
+              assert code==200 and board["status"]=="PENDING"
+          PY
