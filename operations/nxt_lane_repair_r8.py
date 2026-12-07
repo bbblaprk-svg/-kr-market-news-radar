@@ -249,7 +249,7 @@ def _build_snapshot(self, e, current, recovery=False):
                  nxt_reclaim_ratio=reclaim,nxt_volume_accel15=accel,nxt_turnover_accel15=turn,
                  no_chase=no_chase,gate_failures=["NO_CHASE"] if no_chase else [],
                  gate_pending=[] if cls=="ARMED" else ["NXT_FULL_SEQUENCE"],
-                 signal_asof=f.get("nxt_last_at"),
+                 signal_asof=f.get("signal_asof"),
                  score=(4*sum(x is True for x in (impulse,recompression,reaccel,highhold)) + min(ch,10)))
         lanes["NXT_POST_ACCEL_LANE"].append(z)
 

@@ -133,3 +133,24 @@ class NxtEvidenceContractTests(unittest.TestCase):
             store.reconcile("NXT",row["lane"],[dict(row)],{"005930":"a"},now)
             self.assertEqual(store.records("events","NXT")["rows"][0]["event"],"NEW")
             self.assertEqual(store.records("candidates","NXT")["rows"][0]["occurrences"],1)
+
+    def test_native_clock_normalizes_only_real_intraday_timestamp(self):
+        from .candidate_integrity import native_nxt_timestamp
+        from . import engine as e
+        self.assertEqual(native_nxt_timestamp("2026-11-27T18:59"),"2026-11-27T18:59:00+09:00")
+        self.assertIsNone(native_nxt_timestamp("2026-11-27"))
+        self.assertIsNone(e.dt("2026-11-27T18:59"))
+    def test_conflicting_market_tags_are_unusable(self):
+        from . import engine as e
+        self.assertIsNone(e.venue({"venue":"NXT","market":"KRX"}))
+        self.assertEqual(e.venue({"venue":"NXT","market":"KOSDAQ"}),"NXT")
+    def test_fresh_price_does_not_require_live_entry_eligibility(self):
+        from .nxt_evidence_contract import project_row
+        from . import engine as e
+        now=e.dt("2026-11-27T18:59:30+09:00")
+        row={"market":"NXT","venue":"NXT","code":"005930","lane":"NXT_POST_ACCEL_LANE","price":10000,"price_asof":"2026-11-27T18:59:00+09:00","quote_quality":"REST_CURRENT","classification":"WATCH"}
+        z=project_row(row,None,e,now,False)
+        self.assertEqual(z["price"],10000)
+        self.assertEqual(z["quote_quality"],"REST_CURRENT")
+        self.assertFalse(z["entry_eligible"])
+        self.assertEqual(z["decision"],"PENDING")

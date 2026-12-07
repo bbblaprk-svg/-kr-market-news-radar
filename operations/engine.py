@@ -111,10 +111,9 @@ def authority_scope_consistent(audit, drift_ratio=0.01, min_large_universe=500):
         return True
     return False
 def venue(r):
-    v = str(pick(r, 'venue', 'exchange') or '').upper()
-    if v in ('KRX', 'NXT'): return v
-    v = str(r.get('market') or '').upper()
-    return v if v in ('KRX', 'NXT') else None
+    tags={str(r.get(k) or '').upper() for k in ('venue','exchange','market')}
+    tags=tags & {'KRX','NXT'}
+    return next(iter(tags)) if len(tags)==1 else None
 
 def trade_date(v):
     """Only literal exchange daily dates, never reinterpret a calendar day as an intraday quote."""
@@ -1152,7 +1151,7 @@ class Operations:
         # LS numbers remain supplemental and never overwrite KIS current/flow values.
         ls_at=pick(ls,'source_timestamp','timestamp_kst','quote_at')
         ls_price=number(pick(ls,'price','current_price'))
-        cross=(abs(ls_price/p-1)<=.005) if p and ls_price and venue(ls)==market and fresh(ls_at,current) and fresh(q_at,current) and trade_date(ls_at)==trade_date(q_at) else None
+        cross=(abs(ls_price/p-1)<=.005) if p and ls_price and venue(ls)==market and fresh(ls_at,current) and fresh(q_at,current) and dt(ls_at).date()==dt(q_at).date() else None
         typ=pick(r,'security_type','instrument_type'); common=True if typ in ('COMMON','COMMON_STOCK','보통주') else (False if typ in ('ETF','ETN','PREFERRED','SPAC','REIT') else None)
         hist=history_metrics(bars,reference_daily)
         out=dict(code=c,name=r.get('name') if r.get('name') and r.get('name')!=c else 'UNAVAILABLE',market=market,
@@ -1261,7 +1260,7 @@ class Operations:
                     if market=='NXT':
                         s=nxtrows.get(c,{})
                         if s:
-                            candidates.append(('NXT_POST_ACCEL_LANE',s,s.get('nxt_last_at'),s.get('gate_status'),True if s.get('gate_status')=='PASS' else False if s.get('gate_status')=='FAIL' else None))
+                            candidates.append(('NXT_POST_ACCEL_LANE',s,s.get('signal_asof'),s.get('gate_status'),True if s.get('gate_status')=='PASS' else False if s.get('gate_status')=='FAIL' else None))
                         else:pending['NXT_SERIES_OR_SETUP']+=1
                     else:
                         s=v17.get(c)

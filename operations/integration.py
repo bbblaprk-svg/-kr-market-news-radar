@@ -1,6 +1,6 @@
 """Adapters use only existing local objects; never start a broker client or collect bars."""
 from .engine import Operations, number, code, dt, stamp, fresh, tri, valid_code, venue
-from .candidate_integrity import native_nxt_minute_proven
+from .candidate_integrity import native_nxt_minute_proven, native_nxt_timestamp
 from .trading_calendar import recent_sessions
 from pathlib import Path
 import json, hashlib, threading, os, sqlite3
@@ -124,7 +124,7 @@ def attach(app):
             if not isinstance(raw,dict) or not raw.get('nxt_bar_count') or venue(raw) not in (None,'NXT'):
                 pending+=1;continue
             f=dict(raw)
-            f.update(code=c,venue='NXT',name=r.get('name'),signal_asof=f.get('nxt_last_at'))
+            f.update(code=c,venue='NXT',name=r.get('name'),signal_asof=native_nxt_timestamp(f.get('nxt_last_at')))
             span=number(f.get('nxt_span_minutes'));count=number(f.get('nxt_bar_count'))
             enough=native_nxt_minute_proven(f,current)
             reclaim=number(f.get('nxt_reclaim_ratio'));accel=number(f.get('nxt_volume_accel15'));hh=number(f.get('nxt_high_hold60'))

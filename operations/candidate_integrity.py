@@ -110,6 +110,17 @@ def empty_lane_message(market: str, lane: str, scan: Mapping[str, Any]) -> str:
     return '검증 완료 · 현재 조건 충족 후보 0건'
 
 
+def native_nxt_timestamp(value):
+    """Normalize only the native NXT minute-series clock, never REST request timestamps."""
+    from datetime import timezone, timedelta
+    try:
+        if not isinstance(value,str) or 'T' not in value:return None
+        at=datetime.fromisoformat(value.replace('Z','+00:00'))
+        if at.tzinfo is None:at=at.replace(tzinfo=timezone(timedelta(hours=9)))
+        return at.isoformat(timespec='seconds')
+    except (TypeError,ValueError,OverflowError):return None
+
+
 def native_nxt_minute_proven(row: Mapping[str, Any], current: datetime,
                              max_age_seconds: int = 1200) -> bool:
     """Proof of a *recent native NXT minute-series re-evaluation*.
@@ -122,13 +133,9 @@ def native_nxt_minute_proven(row: Mapping[str, Any], current: datetime,
     if not isinstance(row, Mapping) or current.tzinfo is None:
         return False
     try:
-        from datetime import timezone, timedelta
-        stamp = row.get('nxt_last_at')
-        if not isinstance(stamp, str) or not stamp.strip():
-            return False
-        at = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
-        if at.tzinfo is None:
-            at = at.replace(tzinfo=timezone(timedelta(hours=9)))
+        stamp=native_nxt_timestamp(row.get('nxt_last_at'))
+        if stamp is None:return False
+        at=datetime.fromisoformat(stamp)
         age = (current - at).total_seconds()
         if age < -5 or age > max_age_seconds or at.astimezone(current.tzinfo).date()!=current.date():
             return False
