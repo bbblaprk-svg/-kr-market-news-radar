@@ -17,8 +17,10 @@ from __future__ import annotations
 
 try:
     from . import nxt_lane_repair_r8_1 as _r81
+    from .candidate_integrity import native_nxt_minute_proven
 except ImportError:
     import nxt_lane_repair_r8_1 as _r81
+    from candidate_integrity import native_nxt_minute_proven
 
 VERSION = "NXT_LANE_REPAIR_R8_2_20261128"
 SUPPORTED = _r81.SUPPORTED
@@ -47,13 +49,13 @@ def _rr_from_feature(f):
     return reward / risk
 
 
-def _native_60m_pass(f):
+def _native_60m_pass(f, current):
     f = f or {}
     bars = _num(f.get("nxt_bar_count"))
     span = _num(f.get("nxt_span_minutes"))
     recent = _num(f.get("nxt_recent60_count"))
     return bool(
-        f.get("gate_status") == "PASS"
+        f.get("gate_status") == "PASS" and native_nxt_minute_proven(f,current)
         and bars is not None and bars >= 60
         and span is not None and span >= 60
         and recent is not None and recent >= 60
@@ -68,7 +70,7 @@ def _merge_unique(existing, additions):
     return out
 
 
-def _enforce_row(row, feature):
+def _enforce_row(row, feature, current):
     """Apply the R8.2 promotion gate to one native-session lane row."""
     z = dict(row or {})
     f = feature or {}
@@ -79,10 +81,11 @@ def _enforce_row(row, feature):
         z["native_entry_gate_status"] = "PROXY_NOT_ELIGIBLE"
         return z
 
-    native_pass = _native_60m_pass(f)
+    native_pass = _native_60m_pass(f,current)
     rr = _rr_from_feature(f)
     rr_pass = rr is not None and rr >= 2.0
     no_chase_fail = z.get("no_chase") is True
+    no_chase_pass = z.get("no_chase") is False
 
     bars = _num(f.get("nxt_bar_count"))
     span = _num(f.get("nxt_span_minutes"))
@@ -102,7 +105,7 @@ def _enforce_row(row, feature):
     gates = dict(z.get("gates") or {})
     gates["NXT_NATIVE_60M_PASS"] = "PASS" if native_pass else "PENDING"
     gates["RR_GE_2"] = "PASS" if rr_pass else ("PENDING" if rr is None else "FAIL")
-    gates["NO_CHASE"] = "FAIL" if no_chase_fail else "PASS"
+    gates["NO_CHASE"] = "FAIL" if no_chase_fail else "PASS" if no_chase_pass else "PENDING"
     z["gates"] = gates
 
     pending = list(z.get("gate_pending") or [])
@@ -131,7 +134,9 @@ def _enforce_row(row, feature):
     z["gate_pending"] = pending
     z["gate_failures"] = failures
 
-    promotion_allowed = native_pass and rr_pass and not no_chase_fail
+    if not no_chase_pass and not no_chase_fail:pending = _merge_unique(pending,["NO_CHASE"])
+    z["gate_pending"] = pending
+    promotion_allowed = native_pass and rr_pass and no_chase_pass
     z["native_entry_gate_status"] = "PASS" if promotion_allowed else "BLOCKED"
 
     cls = str(z.get("classification") or "WATCH")
@@ -163,18 +168,23 @@ def _native_feature_map(self, e, current):
     try:
         live_rows, _, _, _, _ = self.source("NXT")
         latest = self.fetch(self.kis + "/api/ledger/latest/rows?market=NXT&limit=5000")
+        raw=latest.get("rows") or []
+        lm=latest.get("manifest") or {}
         authority_codes = {
-            e.code(r) for r in (latest.get("rows") or [])
-            if isinstance(r, dict) and e.valid_code(e.code(r))
+            e.code(r) for r in raw
+            if isinstance(r, dict) and e.valid_code(e.code(r)) and e.venue(r)=="NXT"
         }
+        expected=int(lm.get("expected_symbols") or latest.get("total") or 0)
+        if latest.get("market") not in (None,"NXT") or lm.get("market") not in (None,"NXT") or lm.get("status")!="READY" or not expected or len(raw)!=len(authority_codes) or len(authority_codes)!=expected:
+            return {}, {"status":"PENDING","error":"NXT_AUTHORITY_UNVERIFIED"}
         rows = [
             r for r in (live_rows or [])
-            if isinstance(r, dict) and e.code(r) in authority_codes
+            if isinstance(r, dict) and e.venue(r)=="NXT" and e.code(r) in authority_codes and e.fresh(r.get("source_timestamp"),current)
         ]
         obj = self.local("nxt", rows, current)
         fmap = {
             e.code(f): f for f in (obj.get("rows", []) if isinstance(obj, dict) else [])
-            if isinstance(f, dict) and e.valid_code(e.code(f))
+            if isinstance(f, dict) and e.valid_code(e.code(f)) and e.venue(f)=="NXT" and e.code(f) in authority_codes
         }
         return fmap, {
             "status": obj.get("status") if isinstance(obj, dict) else "PENDING",
@@ -205,7 +215,7 @@ def _build_snapshot_r82(self, e, current, recovery=False):
     if recovery:
         for lane in NATIVE_ENTRY_LANES:
             snap.setdefault("lanes", {})[lane] = [
-                _enforce_row(z, None) for z in (snap.get("lanes", {}).get(lane) or [])
+                _enforce_row(dict(z,proxy_only=True,classification="REJECT" if z.get("classification")=="REJECT" else "WATCH",decision="PENDING"), None, current) for z in (snap.get("lanes", {}).get(lane) or [])
             ]
         snap["native_entry_gate_counts"] = {
             lane: {
@@ -216,7 +226,6 @@ def _build_snapshot_r82(self, e, current, recovery=False):
             }
             for lane in NATIVE_ENTRY_LANES
         }
-        _save_snapshot(self, snap)
         return snap
 
     fmap, diag = _native_feature_map(self, e, current)
@@ -228,7 +237,7 @@ def _build_snapshot_r82(self, e, current, recovery=False):
         passed = blocked = proxy = 0
         for row in (snap.get("lanes", {}).get(lane) or []):
             c = e.code(row)
-            z = _enforce_row(row, fmap.get(c))
+            z = _enforce_row(row, fmap.get(c), current)
             new_rows.append(z)
             if z.get("proxy_only") is True:
                 proxy += 1
@@ -245,7 +254,6 @@ def _build_snapshot_r82(self, e, current, recovery=False):
         }
 
     snap["native_entry_gate_counts"] = counts
-    _save_snapshot(self, snap)
     return snap
 
 
@@ -266,6 +274,8 @@ def patch_dashboard_file(path):
 
 def selftest():
     # Pure gate tests: early ARMED is downgraded; full 60m+2R survives.
+    from datetime import datetime
+    current=datetime.fromisoformat("2026-11-27T19:00:00+09:00")
     early = {
         "lane": "HVTB_V1_6", "classification": "ARMED",
         "live_board_state": "ARMED", "decision": "PENDING",
@@ -276,33 +286,33 @@ def selftest():
         "nxt_span_minutes": 30, "nxt_recent60_count": 30,
         "entry_price": 100, "stop_price": 95, "target_price": 112,
     }
-    a = _enforce_row(early, f30)
+    a = _enforce_row(early, f30, current)
     assert a["classification"] == "WATCH"
     assert a["native_entry_gate_status"] == "BLOCKED"
     assert "NXT_NATIVE_60M_PASS" in a["gate_pending"]
 
     f60 = {
-        "gate_status": "PASS", "nxt_bar_count": 60,
+        "gate_status": "PASS", "venue":"NXT", "nxt_last_at":"2026-11-27T18:59:00+09:00", "nxt_bar_count": 60,
         "nxt_span_minutes": 60, "nxt_recent60_count": 60,
         "entry_price": 100, "stop_price": 95, "target_price": 112,
     }
-    b = _enforce_row(early, f60)
+    b = _enforce_row(early, f60, current)
     assert b["classification"] == "ARMED"
     assert b["native_entry_gate_status"] == "PASS"
     assert b["native_rr"] >= 2.0
 
     low_rr = dict(f60, target_price=108)
-    c = _enforce_row(early, low_rr)
+    c = _enforce_row(early, low_rr, current)
     assert c["classification"] == "WATCH"
     assert "RR_GE_2" in c["gate_failures"]
 
     chase = dict(early, no_chase=True)
-    d = _enforce_row(chase, f60)
+    d = _enforce_row(chase, f60, current)
     assert d["classification"] == "REJECT"
     assert "NO_CHASE" in d["gate_failures"]
 
     proxy = dict(early, proxy_only=True, classification="WATCH")
-    p = _enforce_row(proxy, None)
+    p = _enforce_row(proxy, None, current)
     assert p["classification"] == "WATCH"
     assert p["native_entry_gate_status"] == "PROXY_NOT_ELIGIBLE"
 

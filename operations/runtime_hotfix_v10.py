@@ -188,7 +188,7 @@ def _corroborated_rest(row,current,fresh):
     from math import isfinite
     if row.get("quote_quality")!="REST_CURRENT" or row.get("timestamp_quality") not in ("REQUEST_TIMESTAMP","REQUEST_TIME_ONLY","REQUEST_TIME"):
         return False
-    if not fresh(row.get("price_asof"),current) or row.get("ls_crosscheck") is not True:
+    if not fresh(row.get("price_asof"),current) or row.get("ls_crosscheck") is not True or (row.get("market")=="NXT" and row.get("ls_venue")!="NXT"):
         return False
     p,lp=row.get("price"),row.get("ls_price")
     if not all(isinstance(v,(float,int)) and not isinstance(v,bool) and isfinite(v) and v>0 for v in (p,lp)) or abs(lp/p-1)>.005:
@@ -640,11 +640,12 @@ def _install_candidate_lifecycle(e):
                         if lane=='HVTB_V1_6':row.update(hvtb_action_state='ACTION_WAIT',hvtb_action_reason=pool_reason)
                 state_keys=('classification','decision','upstream_state','gate_failures','gate_pending','spike_date','re25_runtime_state','candidate_stale')
                 changed=any(prev.get(k)!=row.get(k) for k in state_keys)
-                event='NEW' if not old or not old['active'] else ('EXIT' if source_proven and row['classification']=='REJECT' and prev.get('classification')!='REJECT' else 'REENTER' if source_proven and prev.get('candidate_stale') is True else 'CHANGE' if changed else 'HOLD')
+                event=('OBSERVED' if not source_proven else 'NEW') if not old else ('REENTER' if source_proven and not old['active'] else 'NEW' if source_proven and not old['occurrences'] else 'INVALIDATED' if source_proven and row['classification']=='REJECT' and prev.get('classification')!='REJECT' else 'REENTER' if source_proven and prev.get('candidate_stale') is True else 'CHANGE' if changed else 'HOLD')
                 occ=(old['occurrences'] if old else 0)+(event in ('NEW','REENTER'))
                 row.update(first_seen_at=old['first_at'] if old else at,occurred_at=at if source_proven and (changed or event in ('NEW','REENTER')) else prev.get('occurred_at',at),last_seen_at=at,occurrences=occ)
                 sid=old['signal_id'] if old else None
-                if row['classification']=='PRIME' and (not old or not old['active'] or prev.get('classification')!='PRIME'):
+                existing_signal=c.execute('SELECT status FROM outcomes WHERE id=?',(sid,)).fetchone() if sid else None
+                if row['classification']=='PRIME' and (not old or not old['active'] or prev.get('classification')!='PRIME') and not (old and old['active'] and existing_signal and existing_signal['status']=='TRACKING_SIGNAL'):
                     sid=key+':'+at
                     c.execute('INSERT OR IGNORE INTO outcomes(id,market,lane,code,name,entry_at,entry_price,stop,target,mfe,mae,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(sid,market,lane,row['code'],row['name'],at,row['entry_price'],row['stop_price'],row['target_price'],0,0,'TRACKING_SIGNAL'))
                 row['signal_id']=sid
@@ -657,16 +658,21 @@ def _install_candidate_lifecycle(e):
                 p=json.loads(old['payload'])
                 fully_evaluated=complete is True or (isinstance(complete,(set,frozenset)) and old['code'] in complete)
                 if not fully_evaluated:
+                    was=p.get('candidate_lifecycle')
                     p=e.data_hold(p,at=at,reason='SOURCE_INCOMPLETE')
-                    c.execute('UPDATE candidates SET payload=? WHERE key=?',(json.dumps(e.clean(p),ensure_ascii=False),key));continue
+                    c.execute('UPDATE candidates SET payload=? WHERE key=?',(json.dumps(e.clean(p),ensure_ascii=False),key))
+                    if was!=p.get('candidate_lifecycle'):
+                        c.execute('INSERT INTO events(at,market,lane,code,name,event,reason,payload) VALUES(?,?,?,?,?,?,?,?)',(at,market,lane,p['code'],p['name'],'DATA_HOLD','SOURCE_INCOMPLETE',json.dumps(self._event_snapshot(p),ensure_ascii=False)))
+                    continue
                 previous_miss_at=e.dt(p.get('candidate_last_miss_at'));scan_at=e.dt(at)
                 distinct=not(previous_miss_at and scan_at and scan_at<=previous_miss_at)
                 missed=min(max_misses,int(p.get('candidate_miss_count') or 0)+(1 if distinct else 0))
                 if missed<max_misses:
                     p.update(classification='WATCH',decision='PENDING',data_status='PENDING',candidate_miss_count=missed,candidate_stale=False,candidate_last_miss_at=at if distinct else p.get('candidate_last_miss_at'),candidate_lifecycle='VERIFIED_MISS_'+str(missed),gate_pending=sorted(set(list(p.get('gate_pending') or [])+['CONFIRMED_RESCAN_NOT_SELECTED'])))
                     c.execute('UPDATE candidates SET payload=?,last_at=? WHERE key=?',(json.dumps(e.clean(p),ensure_ascii=False),at,key));continue
-                c.execute('UPDATE candidates SET active=0,last_at=? WHERE key=?',(at,key))
-                c.execute('INSERT INTO events(at,market,lane,code,name,event,reason,payload) VALUES(?,?,?,?,?,?,?,?)',(at,market,lane,p['code'],p['name'],'EXIT','VERIFIED_CODE_NOT_SELECTED_3_CYCLES',json.dumps(self._event_snapshot(p),ensure_ascii=False)))
+                p.update(classification='WATCH',decision='CANCEL',data_status='READY',candidate_miss_count=missed,candidate_stale=True,candidate_last_miss_at=at,candidate_lifecycle='EXITED_VERIFIED')
+                c.execute('UPDATE candidates SET active=0,last_at=?,payload=? WHERE key=?',(at,json.dumps(e.clean(p),ensure_ascii=False),key))
+                c.execute('INSERT INTO events(at,market,lane,code,name,event,reason,payload) VALUES(?,?,?,?,?,?,?,?)',(at,market,lane,p['code'],p['name'],'EXIT','VERIFIED_CODE_NOT_SELECTED_'+str(max_misses)+'_CYCLES',json.dumps(self._event_snapshot(p),ensure_ascii=False)))
     e.Store.reconcile=reconcile
 
 

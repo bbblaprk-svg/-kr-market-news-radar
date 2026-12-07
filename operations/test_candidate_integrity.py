@@ -65,3 +65,37 @@ class CandidateIntegrityTests(unittest.TestCase):
     def test_unknown_scope_fails_closed(self):
         with self.assertRaises(ValueError):
             EvaluationEvidence('UNKNOWN','RE_EXPLOSION_25',frozenset(),True)
+
+
+class NxtEvidenceContractTests(unittest.TestCase):
+    def test_snapshot_rejects_mixed_venue_and_duplicates(self):
+        from .nxt_evidence_contract import snapshot_rows_valid
+        row={"market":"NXT","venue":"NXT","code":"005930"}
+        base={"trade_date":"2026-11-27","lanes":{"NXT_POST_ACCEL_LANE":[row]}}
+        self.assertTrue(snapshot_rows_valid(base))
+        self.assertFalse(snapshot_rows_valid(dict(base,lanes={"NXT_POST_ACCEL_LANE":[dict(row,venue="KRX")]})))
+        self.assertFalse(snapshot_rows_valid(dict(base,lanes={"NXT_POST_ACCEL_LANE":[row,row]})))
+    def test_eod_price_visible_but_never_entry(self):
+        from .nxt_evidence_contract import project_row
+        from . import engine as e
+        current=e.dt("2026-11-30T08:00:00+09:00")
+        row={"market":"NXT","venue":"NXT","code":"005930","lane":"NXT_POST_ACCEL_LANE","price":10000,"price_asof":"2026-11-27T19:50:00+09:00","quote_quality":"REST_CURRENT","classification":"PRIME","decision":"BUY","native_entry_gate_status":"PASS"}
+        result=project_row(row,None,e,current,False)
+        self.assertEqual(result["price"],10000)
+        self.assertEqual(result["quote_quality"],"REST_STALE")
+        self.assertEqual(result["decision"],"PENDING")
+        self.assertFalse(result["entry_eligible"])
+    def test_native_proof_rejects_prior_day_even_if_age_limit_large(self):
+        from datetime import datetime
+        current=datetime.fromisoformat("2026-11-30T16:30:00+09:00")
+        r={"venue":"NXT","nxt_last_at":"2026-11-27T19:50:00+09:00","nxt_bar_count":70,"nxt_span_minutes":69,"nxt_recent60_count":60}
+        self.assertFalse(native_nxt_minute_proven(r,current,999999))
+    def test_unknown_no_chase_does_not_pass(self):
+        from .nxt_lane_repair_r8_2 import _enforce_row
+        from datetime import datetime
+        current=datetime.fromisoformat("2026-11-27T19:00:00+09:00")
+        f={"venue":"NXT","nxt_last_at":"2026-11-27T18:59:00+09:00","gate_status":"PASS","nxt_bar_count":60,"nxt_span_minutes":60,"nxt_recent60_count":60,"entry_price":100,"stop_price":95,"target_price":112}
+        row={"classification":"ARMED","lane":"NXT_POST_ACCEL_LANE","no_chase":None}
+        z=_enforce_row(row,f,current)
+        self.assertEqual(z["gates"]["NO_CHASE"],"PENDING")
+        self.assertEqual(z["classification"],"WATCH")

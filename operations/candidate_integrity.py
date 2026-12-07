@@ -64,7 +64,6 @@ def data_hold(prior: Mapping[str, Any], *, at: str,
     Recovery proof and genuine price invalidations are handled separately.
     """
     p = dict(prior)
-    already_held = p.get('candidate_lifecycle') == 'DATA_HOLD'
     p['prior_verified_classification'] = p.get('prior_verified_classification') or p.get('classification')
     p['prior_verified_decision'] = p.get('prior_verified_decision') or p.get('decision')
     p['classification'] = 'WATCH'
@@ -131,7 +130,7 @@ def native_nxt_minute_proven(row: Mapping[str, Any], current: datetime,
         if at.tzinfo is None:
             at = at.replace(tzinfo=timezone(timedelta(hours=9)))
         age = (current - at).total_seconds()
-        if age < -5 or age > max_age_seconds:
+        if age < -5 or age > max_age_seconds or at.astimezone(current.tzinfo).date()!=current.date():
             return False
         if str(row.get('venue') or '') != 'NXT':
             return False

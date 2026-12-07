@@ -28,8 +28,10 @@ from urllib.parse import parse_qs, urlparse
 
 try:
     from . import nxt_lane_repair_r8_3 as _r83
+    from .nxt_evidence_contract import project_board, snapshot_rows_valid
 except ImportError:
     import nxt_lane_repair_r8_3 as _r83
+    from nxt_evidence_contract import project_board, snapshot_rows_valid
 
 _r82 = _r83._r82
 _r81 = _r82._r81
@@ -98,11 +100,13 @@ def _snapshot_is_safe(snap):
         return False, "MANIFEST_NOT_READY"
     if not snap.get("trade_date"):
         return False, "TRADE_DATE_MISSING"
+    if not snapshot_rows_valid(snap):
+        return False, "ROW_MARKET_OR_SCHEMA_MISMATCH"
     return True, "SAFE"
 
 
 def _group(row):
-    return "MONITOR" if str((row or {}).get("classification") or "") == "REJECT" else "FOCUS"
+    return _r83._pool_group(row)
 
 
 def _migrate_snapshot_dict(raw):
@@ -146,7 +150,7 @@ def _migrate_snapshot_dict(raw):
                 gates = dict(z.get("gates") or {})
                 gates["NXT_NATIVE_60M_PASS"] = "PENDING"
                 gates["RR_GE_2"] = "PENDING"
-                gates["NO_CHASE"] = "FAIL" if z.get("no_chase") is True else "PASS"
+                gates["NO_CHASE"] = "FAIL" if z.get("no_chase") is True else "PENDING"
                 z["gates"] = gates
                 pending = list(z.get("gate_pending") or [])
                 for item in ("NXT_NATIVE_60M_PASS", "RR_GE_2"):
@@ -191,7 +195,11 @@ def _compat_read_snapshot(self):
     cached = getattr(self, "_nxt_r8_snapshot", None)
     if isinstance(cached, dict):
         if cached.get("version") == VERSION:
-            return cached
+            ok,reason=_snapshot_is_safe(cached)
+            if ok:return cached
+            self._nxt_r8_snapshot=None
+            self._nxt_r8_snapshot_reject_reason=reason
+            return None
         migrated, _ = _migrate_snapshot_dict(cached)
         if isinstance(migrated, dict):
             _write_snapshot(self, migrated)
@@ -204,6 +212,10 @@ def _compat_read_snapshot(self):
         return None
 
     if isinstance(raw, dict) and raw.get("version") == VERSION:
+        ok,reason=_snapshot_is_safe(raw)
+        if not ok:
+            self._nxt_r8_snapshot_reject_reason=reason
+            return None
         self._nxt_r8_snapshot = raw
         return raw
 
@@ -224,6 +236,10 @@ def _build_snapshot_r831(self, e, current, recovery=False):
     snap["startup_safe"] = True
     snap["visibility_contract_version"] = VERSION
     _r83._assign_pool_groups(snap)
+    ok,reason=_snapshot_is_safe(snap)
+    if not ok:
+        self._nxt_r8_snapshot_reject_reason=reason
+        return None
     _write_snapshot(self, snap)
     return snap
 
@@ -336,6 +352,8 @@ def apply(e):
                 if not isinstance(snap, dict):
                     return _fast_pending_board(e, self, raw_path, lane)
 
+            if market == "NXT" and kind == "board" and lane in SUPPORTED:
+                return 200,e.clean(project_board(self,e,snap,lane,q,_r8._lane_rows,_r8._session_active))
             status, payload = base_api(self, raw_path)
             if kind == "status" and isinstance(payload, dict):
                 snap = _compat_read_snapshot(self)
@@ -385,11 +403,11 @@ def selftest():
         "manifest": {"status": "READY", "expected_symbols": 444},
         "lanes": {
             "NXT_POST_ACCEL_LANE": [
-                {"code": "A", "classification": "ARMED", "decision": "BUY"},
-                {"code": "B", "classification": "REJECT", "no_chase": True},
+                {"code": "000001", "market":"NXT", "venue":"NXT", "classification": "ARMED", "decision": "BUY"},
+                {"code": "000002", "market":"NXT", "venue":"NXT", "classification": "REJECT", "no_chase": True},
             ],
             "HVTB_V1_6": [
-                {"code": "C", "classification": "PRIME"},
+                {"code": "000003", "market":"NXT", "venue":"NXT", "classification": "PRIME"},
             ],
             "LIMIT_ATTACK": [],
             "V17_ACTION_PRE": [],
@@ -409,7 +427,7 @@ def selftest():
     assert a["decision"] == "PENDING"
     assert a["proxy_only"] is True
     assert a["native_entry_gate_status"] == "PROXY_NOT_ELIGIBLE"
-    assert a["candidate_pool_group"] == "FOCUS"
+    assert a["candidate_pool_group"] == "MONITOR"
     assert b["candidate_pool_group"] == "MONITOR"
     assert c["classification"] == "WATCH"
 

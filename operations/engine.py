@@ -203,7 +203,7 @@ def apply_runtime_quote(row,quote,current):
                timestamp_quality=quote.get('source_timestamp_quality'),
                quote_quality=quote.get('quality'),
                runtime_quote_status='READY' if grade=='EXCHANGE' else 'REFERENCE_CURRENT',
-               runtime_no_chase=(number(quote.get('change_rate')) is not None and number(quote.get('change_rate'))>5))
+               runtime_no_chase=(None if number(quote.get('change_rate')) is None else number(quote.get('change_rate'))>=10 if row.get('lane')=='NXT_POST_ACCEL_LANE' else number(quote.get('change_rate'))>5))
     after=(out.get('price'),out.get('change_pct'),out.get('volume'),out.get('turnover'),out.get('price_asof'),out.get('timestamp_quality'),out.get('quote_quality'),out.get('runtime_quote_status'))
     return out, before!=after
 
@@ -997,11 +997,13 @@ class Operations:
             if isinstance(v17_obj,dict):
                 for z in v17_obj.get('candidates',[])+v17_obj.get('watch',[]):
                     if isinstance(z,dict) and valid_code(code(z)):v17_map[code(z)]=z
-            alpha_obj=self.local('alpha','KRX');alpha_map={}
-            if isinstance(alpha_obj,dict):
-                for k in ('sector_live_pool','live_pool','top_watch','top_final'):
-                    for z in alpha_obj.get(k,[]) or []:
-                        if isinstance(z,dict) and valid_code(code(z)):alpha_map[code(z)]=z
+            alpha_maps={}
+            for m in ('KRX','NXT'):
+                alpha_obj=self.local('alpha',m);alpha_maps[m]={}
+                if isinstance(alpha_obj,dict):
+                    for k in ('sector_live_pool','live_pool','top_watch','top_final'):
+                        for z in alpha_obj.get(k,[]) or []:
+                            if isinstance(z,dict) and valid_code(code(z)) and (venue(z) or venue(alpha_obj))==m:alpha_maps[m][code(z)]=z
             fm_obj=self.local('fullmarket');fm_map={}
             if isinstance(fm_obj,dict):
                 for z in fm_obj.get('candidates',[]) or []:
@@ -1025,14 +1027,14 @@ class Operations:
                     elif lane=='RE_EXPLOSION_25':
                         newrow,_=re25_runtime_transition(newrow,q,current)
                     elif lane=='V17_ACTION_PRE':
-                        z=v17_map.get(c)
+                        z=v17_map.get(c) if market=='KRX' else None
                         if z:
                             newrow['runtime_upstream_state']=pick(z,'status','pre_status','signal_track') or row.get('upstream_state')
                             newrow['runtime_signal_asof']=pick(z,'signal_asof','generated_at')
                             newrow['runtime_lane_state']='NATIVE_REFRESHED'
                         else:newrow['runtime_lane_state']='NATIVE_NOT_RECONFIRMED'
                     elif lane=='ASYMMETRIC_RS':
-                        z=alpha_map.get(c)
+                        z=alpha_maps[market].get(c)
                         if z:
                             for k in ('rs5','rs20','sector_breadth'):
                                 v=pick(z,k,k.upper())
@@ -1042,7 +1044,7 @@ class Operations:
                             newrow['runtime_lane_state']='RS_REFRESHED'
                         else:newrow['runtime_lane_state']='RS_NOT_RECONFIRMED'
                     elif lane=='CAPITAL_HANDOFF':
-                        z=fm_map.get(c)
+                        z=fm_map.get(c) if market=='KRX' else alpha_maps[market].get(c)
                         if z:
                             newrow['runtime_capital_handoff_confirmed']=tri(z.get('capital_handoff_confirmed'))
                             newrow['runtime_upstream_state']=z.get('selection_state')
@@ -1054,6 +1056,8 @@ class Operations:
                             for k in ('impulse_seen','recompression_seen','reaccel_seen','high_hold60_confirmed',
                                       'price_hold','entry_price','stop_price','target_price','stop_source','target_source','signal_asof'):
                                 if k in z:newrow[k]=z[k]
+                            newrow['impulse_seen']=z.get('nxt_impulse_seen')
+                            newrow['recompression_seen']=z.get('nxt_recompression_seen')
                             newrow['high_hold60']=number(z.get('nxt_high_hold60'))
                             newrow['volume_accel15']=number(z.get('nxt_volume_accel15'))
                             newrow['turnover_accel15']=number(z.get('nxt_turnover_accel15'))
@@ -1141,14 +1145,14 @@ class Operations:
         # LS numbers remain supplemental and never overwrite KIS current/flow values.
         ls_at=pick(ls,'source_timestamp','timestamp_kst','quote_at')
         ls_price=number(pick(ls,'price','current_price'))
-        cross=(abs(ls_price/p-1)<=.005) if p and ls_price and fresh(ls_at,current) and fresh(q_at,current) else None
+        cross=(abs(ls_price/p-1)<=.005) if p and ls_price and venue(ls)==market and fresh(ls_at,current) and fresh(q_at,current) and trade_date(ls_at)==trade_date(q_at) else None
         typ=pick(r,'security_type','instrument_type'); common=True if typ in ('COMMON','COMMON_STOCK','보통주') else (False if typ in ('ETF','ETN','PREFERRED','SPAC','REIT') else None)
         hist=history_metrics(bars,reference_daily)
         out=dict(code=c,name=r.get('name') if r.get('name') and r.get('name')!=c else 'UNAVAILABLE',market=market,
             price=p,change_pct=number(r.get('change_rate')),turnover=number(r.get('turnover')),volume=number(r.get('volume')),
             price_asof=q_at,timestamp_quality=r.get('source_timestamp_quality'),quote_quality=r.get('quality'),signal_asof=signal_at,signal_reference_date=trade_date(pick(signal,'signal_reference_date','signal_history_date','date')),
             market_cap_100m=number(r.get('market_cap_100m')),common_stock_confirmed=common,
-            source='KIS_AUTHORITY',price_source=r.get('source'),ls_source=ls.get('source','LS_READONLY_CACHE'),ls_asof=ls_at,ls_price=ls_price,ls_crosscheck=cross,
+            source='KIS_AUTHORITY',price_source=r.get('source'),ls_source=ls.get('source','LS_READONLY_CACHE'),ls_asof=ls_at,ls_price=ls_price,ls_venue=venue(ls),ls_crosscheck=cross,
             foreign_net=number(r.get('foreign_net')),institution_net=number(r.get('institution_net')),program_net=number(r.get('program_net')),
             ls_foreign_reference=number(pick(ls,'foreign_net','foreign_level')),ls_institution_reference=number(pick(ls,'institution_net','institution_level')),ls_program_reference=number(pick(ls,'program_net','program_level')),
             execution_strength=number(r.get('execution_strength')),rvol=number(r.get('rvol')),vwap=number(r.get('vwap')),
@@ -1250,7 +1254,7 @@ class Operations:
                     if market=='NXT':
                         s=nxtrows.get(c,{})
                         if s:
-                            candidates.append(('NXT_POST_ACCEL_LANE',s,nxt.get('source_asof'),s.get('gate_status'),s.get('gate_status')=='PASS'))
+                            candidates.append(('NXT_POST_ACCEL_LANE',s,s.get('nxt_last_at'),s.get('gate_status'),True if s.get('gate_status')=='PASS' else False if s.get('gate_status')=='FAIL' else None))
                         else:pending['NXT_SERIES_OR_SETUP']+=1
                     else:
                         s=v17.get(c)
@@ -1343,7 +1347,7 @@ class Operations:
                             # integration.nxt() has source_asof=None by design;
                             # use native per-stock minute-series timestamps and
                             # 60-bar coverage instead of a nonexistent global clock.
-                            ready={c for c,z in nxtrows.items() if native_nxt_minute_proven(z,current)}
+                            ready={c for c,z in nxtrows.items() if c in set(nxt.get('evaluated_codes') or []) and native_nxt_minute_proven(z,current)}
                         elif lane=='ASYMMETRIC_RS':
                             # Alpha is a bounded candidate/result source, not a 2406-row
                             # authority universe.  Scope readiness to rows with their own

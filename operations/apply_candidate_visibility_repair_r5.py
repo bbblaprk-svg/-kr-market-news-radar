@@ -36,7 +36,7 @@ def patch_engine(path: Path) -> str:
     new=(
         "                        # "+MARK+": whole-market completeness must not erase fresh per-symbol proof.\n"
         "                        # Only producer-verified codes that are also present in the current authority qmap are confirmed.\n"
-        "                        lane_complete=(set(ready) & set(qmap)) if applicable else set()\n"
+        "                        lane_complete={c for c in set(ready) & set(qmap) if fresh(qmap[c].get(\'source_timestamp\'),current) and qmap[c].get(\'quality\') not in (\'STALE\',\'EXPIRED\',\'REST_STALE\')} if applicable else set()\n"
     )
     n=s.count(old)
     if n!=1:
