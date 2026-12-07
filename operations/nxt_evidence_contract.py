@@ -33,9 +33,17 @@ def _approved(row,registry,e,current,active):
     if registry.get("classification")!="PRIME" or registry.get("decision")!="PRIME" or registry.get("data_status")!="READY":return False
     if not e.fresh(registry.get("candidate_seen_at"),current,780) or not e.fresh(registry.get("signal_asof"),current,600):return False
     if not e.fresh(registry.get("price_asof"),current) or registry.get("quote_quality") in BAD or registry.get("timestamp_quality")!="EXCHANGE_TIMESTAMP":return False
-    if registry.get("runtime_no_chase") is True or registry.get("runtime_quote_grade")=="STALE":return False
+    if row.get("classification")=="REJECT" or row.get("no_chase") is True or registry.get("runtime_no_chase") is True or registry.get("runtime_quote_grade")=="STALE":return False
     p=e.number(registry.get("price")); ch=e.number(registry.get("change_pct"))
     if p is None or p<=0 or ch is None or ch>=10:return False
+    # A newer observation must not be overwritten by the older approved price.
+    src_at=e.dt(row.get("price_asof")); reg_at=e.dt(registry.get("price_asof"))
+    if src_at and reg_at and src_at>reg_at:return False
+    if registry.get("ls_venue")!="NXT" or registry.get("ls_crosscheck") is not True or not e.fresh(registry.get("ls_asof"),current):return False
+    lp=e.number(registry.get("ls_price"))
+    if lp is None or lp<=0 or abs(lp/p-1)>.005:return False
+    stop=e.number(registry.get("stop_price"));target=e.number(registry.get("target_price"))
+    if stop is None or target is None or not 0<stop<p<target or (p-stop)/p>.06 or (target-p)/(p-stop)<2:return False
     g=registry.get("gates") or {}
     return REQUIRED.issubset(g) and all(v=="PASS" for v in g.values())
 
@@ -44,12 +52,13 @@ def project_row(src,registry,e,current,active):
     z["discovery_classification"]=src.get("classification")
     if registry and registry.get("market")=="NXT" and registry.get("code")==z.get("code") and registry.get("lane")==z.get("lane"):
         rp=e.dt(registry.get("price_asof"));sp=e.dt(z.get("price_asof"))
-        if rp and (not sp or rp>=sp) and e.fresh(registry.get("price_asof"),current) and registry.get("quote_quality") not in BAD:
+        if rp and (not sp or rp>=sp) and e.fresh(registry.get("price_asof"),current) and registry.get("quote_quality") not in BAD and e.number(registry.get("price")) is not None and e.number(registry.get("price"))>0:
             for k in ("price","price_asof","timestamp_quality","quote_quality","price_source","change_pct","volume","turnover","runtime_quote_grade"):
                 z[k]=registry.get(k)
             z["price_origin"]="LIVE_QUOTE"
         for k in ("candidate_lifecycle","candidate_seen_at","candidate_miss_count","signal_id","occurrences","first_seen_at"):
             if k in registry:z[k]=registry[k]
+    if e.number(z.get("price")) is None or e.number(z.get("price"))<=0:z["price"]=None
     fresh=e.number(z.get("price")) is not None and e.number(z.get("price"))>0 and e.fresh(z.get("price_asof"),current) and z.get("quote_quality") not in BAD and z.get("price_origin")!="EOD_RETAINED"
     observed_at=e.dt(z.get("price_asof"))
     prior_day=bool(observed_at and observed_at.date()<current.date())

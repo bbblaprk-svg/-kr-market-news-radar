@@ -154,3 +154,38 @@ class NxtEvidenceContractTests(unittest.TestCase):
         self.assertEqual(z["quote_quality"],"REST_CURRENT")
         self.assertFalse(z["entry_eligible"])
         self.assertEqual(z["decision"],"PENDING")
+
+
+    def test_entry_positive_and_negative_matrix(self):
+        from .nxt_evidence_contract import project_row, REQUIRED
+        from . import engine as e
+        now=e.dt("2026-11-27T18:59:30+09:00")
+        ts="2026-11-27T18:59:00+09:00"
+        src={"market":"NXT","venue":"NXT","code":"005930","lane":"NXT_POST_ACCEL_LANE","price":10000,"price_asof":ts,"quote_quality":"FRESH","classification":"ARMED","native_entry_gate_status":"PASS","no_chase":False}
+        reg=dict(src,classification="PRIME",decision="PRIME",data_status="READY",candidate_lifecycle="CONFIRMED_THIS_CYCLE",candidate_seen_at=ts,signal_asof=ts,timestamp_quality="EXCHANGE_TIMESTAMP",change_pct=3,stop_price=9700,target_price=10700,ls_price=10000,ls_venue="NXT",ls_asof=ts,ls_crosscheck=True,gates={k:"PASS" for k in REQUIRED})
+        self.assertTrue(project_row(src,reg,e,now,True)["entry_eligible"])
+        cases=[
+            {"market":"KRX"},{"candidate_lifecycle":"DATA_HOLD"},{"data_status":"PENDING"},
+            {"ls_venue":"KRX"},{"ls_asof":"2026-11-27T18:00:00+09:00"},{"ls_crosscheck":None},
+            {"ls_price":10100},{"runtime_no_chase":True},{"change_pct":10},{"change_pct":None},
+            {"stop_price":9400,"target_price":10500},{"price":10400},{"timestamp_quality":"REQUEST_TIMESTAMP"},
+            {"gates":dict(reg["gates"],NEWS="PENDING")},{"gates":dict(reg["gates"],MARKET_STATE="FAIL")}
+        ]
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                self.assertFalse(project_row(src,dict(reg,**overrides),e,now,True)["entry_eligible"])
+        newer=dict(src,price=11000,price_asof="2026-11-27T18:59:20+09:00",classification="REJECT",no_chase=True)
+        z=project_row(newer,reg,e,now,True)
+        self.assertFalse(z["entry_eligible"])
+        self.assertEqual(z["price"],11000)
+        self.assertFalse(project_row(src,reg,e,now,False)["entry_eligible"])
+
+    def test_zero_price_explicitly_unavailable(self):
+        from .nxt_evidence_contract import project_row
+        from . import engine as e
+        now=e.dt("2026-11-27T18:59:30+09:00")
+        row={"market":"NXT","venue":"NXT","code":"005930","lane":"NXT_POST_ACCEL_LANE","price":0,"price_asof":"2026-11-27T18:59:00+09:00"}
+        z=project_row(row,None,e,now,True)
+        self.assertIsNone(z["price"])
+        self.assertEqual(z["quote_quality"],"UNAVAILABLE")
+        self.assertFalse(z["entry_eligible"])
