@@ -55,7 +55,7 @@ def patch_engine(path: Path) -> None:
             try:
                 la_meta=self.limit_attack.refresh(
                     krx_rows,current,
-                    contexts={'alpha':alpha_map,'v17':v17_map,'fullmarket':fm_map}
+                    contexts={'alpha':alpha_maps.get('KRX',{}),'v17':v17_map,'fullmarket':fm_map}
                 )
             except Exception as exc:
                 la_meta={'status':'PENDING','version':'LIMIT_ATTACK_LIVE_V1_0','error':type(exc).__name__}
