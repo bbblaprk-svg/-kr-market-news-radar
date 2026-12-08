@@ -87,7 +87,7 @@ class WorkerSourceTests(unittest.TestCase):
                 conn.executemany('INSERT INTO bars VALUES(?,?,?,?,?,?,?,?,?)',[('LS','KRX',c,d,10,12,9,11,100) for d in days])
             insert('000001',sessions[-6:]);insert('000002',sessions[:-1]);
             db=Path(tmp)/'bars.db'
-            worker=SimpleNamespace(venue='KRX',store=SimpleNamespace(conn=conn,path=db))
+            worker=SimpleNamespace(venue='KRX',ls=SimpleNamespace(get_daily_bars=lambda *a:None),store=SimpleNamespace(conn=conn,path=db,upsert=lambda *a:None))
             ops=SimpleNamespace(history=SimpleNamespace(path=db),authority_audit={'KRX':{'membership_matched':True}},source=lambda m:([{'code':'000001','market_cap_100m':1000},{'code':'000002','market_cap_100m':1000}],{},True,'fixture',[]))
             def fetch(cls,w,c,expected,current):insert(c,sessions)
             def validate(cls,w,c,expected,required):
@@ -122,3 +122,100 @@ class TopdownWindowTests(unittest.TestCase):
             self.assertIsNone(run(None,{'A':copy},'A',None))
         copy=bars[:12]+bars[13:]+[dict(bars[-1])]
         self.assertIsNone(run(None,{'A':copy},'A',None))
+
+
+class RecentDepthContractTests(unittest.TestCase):
+    """Reproduce both production failures with actual worker code, SQLite,
+    original six-session fixture dates and controlled calendar/authority inputs.
+    The untouched original repository tests also run in CI."""
+    def setUp(self):
+        import ast, tempfile, threading, time, json, math, os
+        from pathlib import Path
+        from datetime import date,datetime,timedelta,timezone
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.cur=datetime(2026,11,15,20,tzinfo=timezone(timedelta(hours=9)))
+        self.days=['2026-11-06','2026-11-09','2026-11-10','2026-11-11','2026-11-12','2026-11-13']
+        old=[];d=date(2026,11,5)
+        while len(old)<214:
+            if d.weekday()<5:old.append(d.isoformat())
+            d-=timedelta(days=1)
+        self.full=list(reversed(old))+self.days
+        def scope(r,required,present):
+            missing=set(required)-set(present)
+            return SimpleNamespace(state='COMPLETE' if not missing else 'DATA_PENDING',reason=None,missing=missing)
+        def number(v):
+            try:
+                v=float(v);return v if math.isfinite(v) else None
+            except (ValueError,TypeError):return None
+        src=ast.parse((Path(__file__).parent/'history_repair.py').read_text())
+        cls=next(n for n in src.body if isinstance(n,ast.ClassDef) and n.name=='KRXHistoryRepair')
+        self.env=dict(json=json,os=os,threading=threading,time=time,date=date,datetime=datetime,timedelta=timedelta,Path=Path,
+                 recent_sessions=lambda day,n:self.full[-n:],is_snapshot_session=lambda d:d in self.full,classify_window=scope,
+                 now=lambda:self.cur,stamp=lambda t=None:(t or self.cur).isoformat(),code=lambda r:r['code'],
+                 expected_closed_daily_date=lambda *a:self.days[-1],valid_code=lambda c:len(c)==6,number=number,
+                 exact_window_counts=exact_window_counts,exact_window_dates=exact_window_dates)
+        exec(compile(ast.Module(body=[cls],type_ignores=[]),str(Path(__file__).parent/'history_repair.py'),'exec'),self.env)
+        self.R=self.env['KRXHistoryRepair']
+    def fixture(self, dates, names=('000001','0120G0'), aligned=True, native=False):
+        from pathlib import Path
+        from datetime import date
+        import threading
+        import pandas as pd
+        p=Path(self.tmp.name)/'hist.sqlite'
+        conn=sqlite3.connect(p);self.addCleanup(conn.close)
+        conn.execute('CREATE TABLE bars(provider TEXT,venue TEXT,symbol TEXT,timestamp TEXT,open REAL,high REAL,low REAL,close REAL,volume REAL,turnover REAL)')
+        def insert(c,ds):
+            conn.executemany('INSERT INTO bars VALUES(?,?,?,?,?,?,?,?,?,?)',[('LS','KRX',c,d,100,101,99,100,100,1000) for d in ds]);conn.commit()
+        for c in names:insert(c,dates)
+        def last_date(provider,venue,c):
+            z=conn.execute('SELECT MAX(timestamp) FROM bars WHERE provider=? AND venue=? AND symbol=?',(provider,venue,c)).fetchone()[0]
+            return date.fromisoformat(z) if z else None
+        def read(provider,venue,c,limit=1):
+            return pd.read_sql_query('SELECT timestamp,open,high,low,close,volume FROM bars WHERE provider=? AND venue=? AND symbol=? ORDER BY timestamp DESC LIMIT ?',conn,params=(provider,venue,c,limit))
+        store=SimpleNamespace(path=p,conn=conn,_lock=threading.RLock(),last_date=last_date,read=read)
+        w=SimpleNamespace(venue='KRX',store=store,calls=[])
+        def bootstrap(c):w.calls.append(c);insert(c,[self.days[-1]])
+        w.bootstrap_one=bootstrap
+        if native:
+            w.ls=SimpleNamespace(get_daily_bars=lambda *a:None);store.upsert=lambda *a:None
+        rows=[{'market':'KRX','code':c,'market_cap_100m':800} for c in names]
+        ops=SimpleNamespace(history=SimpleNamespace(path=p),authority_audit={'KRX':{'membership_matched':aligned}},source=lambda m:(rows,{},True,'KIS_LATEST',[]))
+        r=self.R(ops,lambda venue:w,state_path=Path(self.tmp.name)/'state.json',sleep=lambda x:None,clock=lambda:self.cur)
+        return r,w,insert
+    def test_original_recent_ready_and_no_duplicate_bootstrap(self):
+        r,w,_=self.fixture(self.days[:-1])
+        z=r.batch(self.cur,max_calls=2,pacing=0)
+        self.assertEqual((z['updated'],z['ready'],z['stale']),(2,2,0))
+        z=r.batch(self.cur,max_calls=2,pacing=0)
+        self.assertEqual(z['status'],'READY')
+        self.assertEqual(w.calls,['000001','0120G0'])
+        self.assertEqual(z['depth220_status'],'PENDING')
+        self.assertEqual(z['depth220_repair_reason'],'NATIVE_DEPTH_ADAPTER_UNAVAILABLE')
+    def test_original_cross_snapshot_pending_and_no_depth_call(self):
+        r,w,_=self.fixture(self.days,names=('000001',),aligned=False,native=True)
+        z=r.batch(self.cur,max_calls=1,pacing=0)
+        self.assertEqual(z['status'],'PENDING')
+        self.assertEqual(z['reason'],'KIS_CROSS_SNAPSHOT_UNIVERSE_DELTA_UNVERIFIED')
+        self.assertEqual((z['ready'],z['stale']),(1,0))
+        self.assertEqual(z['depth220_batch_attempted'],0)
+        self.assertEqual(w.calls,[])
+    def test_native_depth_failure_cannot_overwrite_recent_ready(self):
+        r,w,_=self.fixture(self.days,names=('000001',),native=True)
+        def fail(*a):raise RuntimeError('HTTP 503')
+        w.ls.get_daily_bars=fail
+        z=r.batch(self.cur,max_calls=1,pacing=0)
+        self.assertEqual(z['status'],'READY')
+        self.assertEqual(z['depth220_status'],'PENDING')
+        self.assertEqual(z['depth220_repair_reason'],'LS_DEPTH_FETCH_FAILED')
+        self.assertNotIn('000001',r.failed_until)
+        self.assertIn('000001',r.depth_failed_until)
+    def test_depth_inventory_error_does_not_disable_recent_worker(self):
+        r,w,_=self.fixture(self.days[:-1],names=('000001',))
+        def fail(*a):raise RuntimeError('depth unavailable')
+        self.env['exact_window_counts']=fail
+        z=r.batch(self.cur,max_calls=1,pacing=0)
+        self.assertEqual(z['ready'],1)
+        self.assertEqual(z['stale'],0)
+        self.assertEqual(z['depth220_status'],'PENDING')
+        self.assertEqual(z['depth220_repair_reason'],'DEPTH_INVENTORY_UNVERIFIED')
+        self.assertEqual(r.batch(self.cur,max_calls=1,pacing=0)['status'],'READY')
