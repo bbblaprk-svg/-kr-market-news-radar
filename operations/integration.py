@@ -229,5 +229,7 @@ def attach(app):
                    rows=[dict(z,decision='PENDING',entry_eligible=False,price_origin='COMPLETED_DAILY_REFERENCE_ONLY') for z in rows[offset:offset+limit]],offset=offset,limit=limit)
         return 200,clean(out)
     ops.api=api_daily_reference
+    from .independent_result_hub import install_hub
+    install_hub(ops,app)
     repair.start()  # isolated, session-aware, rate-limited EOD repair; native collectors untouched.
     return ops

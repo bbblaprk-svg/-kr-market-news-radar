@@ -1,7 +1,7 @@
 name: NXT evidence regression
 on:
   push:
-    branches: ['fix/nxt-evidence-integrity-20261208', 'fix/kis-manifest-clock-20261208', 'fix/independent-engine-recovery-20261208', main]
+    branches: ['fix/nxt-evidence-integrity-20261208', 'fix/kis-manifest-clock-20261208', 'fix/independent-engine-recovery-20261208', 'fix/independent-evidence-hub-20261208', main]
   pull_request:
     branches: [main]
     paths:
@@ -28,7 +28,7 @@ jobs:
       - name: Compile and test original source
         run: |
           python -m compileall -q operations
-          python -m unittest operations.test_engine operations.test_v41 operations.test_candidate_integrity operations.test_lock_v17_readout operations.test_manifest_clock operations.test_independent_recovery -v
+          python -m unittest operations.test_engine operations.test_v41 operations.test_candidate_integrity operations.test_lock_v17_readout operations.test_manifest_clock operations.test_independent_recovery operations.test_evidence_hub -v
       - name: Compose actual dashboard and apply build-time engine patches in disposable checkout
         run: |
           python - <<'PY'
@@ -49,7 +49,7 @@ jobs:
           PY
           node --check /tmp/ops-dashboard.js
           python -m compileall -q operations
-          python -m unittest operations.test_candidate_integrity operations.test_independent_recovery -v
+          python -m unittest operations.test_candidate_integrity operations.test_independent_recovery operations.test_evidence_hub -v
       - name: Validate deployed registry override and NXT API patch chain
         run: |
           python - <<'PY'
@@ -88,16 +88,16 @@ jobs:
           python - <<'PY'
           import subprocess, zipfile
           head=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
-          paths=["operations/integration.py","operations/topdown_fullscan_adapter_v1.py","operations/history_repair.py","operations/engine.py","operations/nxt_evidence_contract.py","operations/nxt_lane_repair_r8_3_1.py",".github/workflows/nxt-evidence-regression.yml","operations/limit_attack.py","operations/flow_evidence.py","operations/test_independent_recovery.py"]
-          with zipfile.ZipFile('/tmp/independent-engine-recovery-upload.zip','w',zipfile.ZIP_DEFLATED) as z:
+          paths=["operations/integration.py","operations/topdown_fullscan_adapter_v1.py","operations/history_repair.py","operations/engine.py","operations/nxt_evidence_contract.py","operations/nxt_lane_repair_r8_3_1.py",".github/workflows/nxt-evidence-regression.yml","operations/limit_attack.py","operations/flow_evidence.py","operations/test_independent_recovery.py","operations/independent_result_hub.py","operations/test_evidence_hub.py"]
+          with zipfile.ZipFile('/tmp/independent-evidence-hub-upload.zip','w',zipfile.ZIP_DEFLATED) as z:
               for p in paths:
                   z.writestr(p,subprocess.check_output(['git','show',head+':'+p]))
-          with zipfile.ZipFile('/tmp/independent-engine-recovery-upload.zip') as z:
+          with zipfile.ZipFile('/tmp/independent-evidence-hub-upload.zip') as z:
               assert z.testzip() is None and set(z.namelist())==set(paths)
           print("PACKAGE_VERIFIED",head,len(paths))
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: independent-engine-recovery-verified-upload
-          path: /tmp/independent-engine-recovery-upload.zip
+          name: independent-evidence-hub-verified-upload
+          path: /tmp/independent-evidence-hub-upload.zip
           retention-days: 30
