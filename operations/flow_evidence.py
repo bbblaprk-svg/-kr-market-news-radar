@@ -1,6 +1,7 @@
 """Read-only projection of the existing LS program ledger; no broker calls."""
 from pathlib import Path
 import sqlite3
+from contextlib import closing
 from urllib.parse import urlparse,parse_qs
 from .engine import dt,fresh,operational_trade_session
 
@@ -11,7 +12,7 @@ def read_program(ledger,market,current):
     if market not in ("KRX","NXT") or ledger is None:return out
     try:
         path=Path(ledger.db_path).resolve()
-        with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=2) as con:
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=2)) as con:
             con.row_factory=sqlite3.Row
             latest=con.execute("SELECT * FROM ls_program_runs WHERE market=? ORDER BY completed_at DESC LIMIT 1",(market,)).fetchone()
             run=con.execute("SELECT * FROM ls_program_runs WHERE market=? AND status='READY' AND market_rows>0 ORDER BY completed_at DESC LIMIT 1",(market,)).fetchone()

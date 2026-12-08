@@ -1247,6 +1247,7 @@ class Operations:
             recent=[];re25_reference_window=[];krx_reference_day=None
             upstream=self.local('v17');v17={code(x):x for x in upstream.get('candidates',[])+upstream.get('watch',[]) if isinstance(x,dict) and venue(x)=='KRX'}
             v17_at=upstream.get('generated_at')
+            v17_native_upstream=upstream
             # Existing fullmarket output is a traceable discovery source, never a BUY authority.
             fm=self.local('fullmarket');fmrows={code(x):x for x in fm.get('candidates',[]) if isinstance(x,dict)}
             market_meta={}
@@ -1411,8 +1412,9 @@ class Operations:
                         # the producer this cycle.  A partial producer must not be treated
                         # as whole-market complete, but verified rows can still be actionable.
                         if lane=='V17_ACTION_PRE':
-                            # A daily-only evaluation is not proof of an intraday miss.
-                            ready=set()
+                            # Preserve independent native producer proof. A daily-only
+                            # evaluation is not evidence of an intraday miss.
+                            ready=set(v17_native_upstream.get('evaluated_codes') or []) if fresh(v17_at,current,1200) else set()
                         elif lane=='CAPITAL_HANDOFF':
                             ready=set(fm.get('evaluated_codes') or []) if market=='KRX' and fresh(fm.get('generated_at'),current,1200) else {c for c,z in alpha.items() if market=='NXT' and fresh(pick(z,'source_timestamp','timestamp_kst','price_asof'),current,1200) and tri(z.get('capital_handoff_confirmed')) is not None}
                         elif lane=='NXT_POST_ACCEL_LANE':
@@ -1433,7 +1435,7 @@ class Operations:
                             for c in set(ready)&set(qmap):
                                 q=qmap[c]
                                 if not fresh(q.get('source_timestamp'),current) or q.get('quality') in ('STALE','EXPIRED','REST_STALE'):continue
-                                source_at=(nxtrows.get(c,{}).get('nxt_last_at') if lane=='NXT_POST_ACCEL_LANE' else upstream.get('generated_at') if lane=='V17_ACTION_PRE' else fm.get('generated_at') if lane=='CAPITAL_HANDOFF' and market=='KRX' else pick(alpha.get(c,{}),'source_timestamp','timestamp_kst','price_asof'))
+                                source_at=(nxtrows.get(c,{}).get('nxt_last_at') if lane=='NXT_POST_ACCEL_LANE' else v17_at if lane=='V17_ACTION_PRE' else fm.get('generated_at') if lane=='CAPITAL_HANDOFF' and market=='KRX' else pick(alpha.get(c,{}),'source_timestamp','timestamp_kst','price_asof'))
                                 if source_at:lane_complete[c]=str(source_at)
                     self.store.reconcile(market,lane,data,lane_complete,current)
                     proof_count=len(lane_complete) if isinstance(lane_complete,(set,dict)) else (len(rows) if lane_complete is True else 0)

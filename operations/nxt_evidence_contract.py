@@ -52,19 +52,19 @@ def project_row(src,registry,e,current,active):
     z["discovery_classification"]=src.get("classification")
     if registry and registry.get("market")=="NXT" and registry.get("code")==z.get("code") and registry.get("lane")==z.get("lane"):
         rp=e.dt(registry.get("price_asof"));sp=e.dt(z.get("price_asof"))
-        if rp and (not sp or rp>=sp) and e.fresh(registry.get("price_asof"),current) and registry.get("quote_quality") not in BAD and e.number(registry.get("price")) is not None and e.number(registry.get("price"))>0:
+        if active and rp and (not sp or rp>=sp) and e.fresh(registry.get("price_asof"),current) and registry.get("quote_quality") not in BAD and e.number(registry.get("price")) is not None and e.number(registry.get("price"))>0:
             for k in ("price","price_asof","timestamp_quality","quote_quality","price_source","change_pct","volume","turnover","runtime_quote_grade"):
                 z[k]=registry.get(k)
             z["price_origin"]="LIVE_QUOTE"
         for k in ("candidate_lifecycle","candidate_seen_at","candidate_miss_count","signal_id","occurrences","first_seen_at"):
             if k in registry:z[k]=registry[k]
     if e.number(z.get("price")) is None or e.number(z.get("price"))<=0:z["price"]=None
-    fresh=e.number(z.get("price")) is not None and e.number(z.get("price"))>0 and e.fresh(z.get("price_asof"),current) and z.get("quote_quality") not in BAD and z.get("price_origin")!="EOD_RETAINED"
+    fresh=active and e.number(z.get("price")) is not None and e.number(z.get("price"))>0 and e.fresh(z.get("price_asof"),current) and z.get("quote_quality") not in BAD and z.get("price_origin")!="EOD_RETAINED"
     observed_at=e.dt(z.get("price_asof"))
     prior_day=bool(observed_at and observed_at.date()<current.date())
     if not fresh:
         z["quote_quality"]="REST_STALE" if e.number(z.get("price")) is not None else "UNAVAILABLE"
-        z["price_origin"]="EOD_RETAINED" if prior_day else "STALE_REFERENCE"
+        z["price_origin"]="EOD_RETAINED" if prior_day or not active else "STALE_REFERENCE"
     if _approved(src,registry,e,current,active) and fresh:
         z.update(registry)
         z.update(venue="NXT",candidate_pool_group="FOCUS",entry_eligible=True,display_state="ACTION",price_origin="LIVE_QUOTE")
