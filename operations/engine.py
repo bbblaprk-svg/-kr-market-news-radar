@@ -147,7 +147,32 @@ def closed_trade_date_from_manifest(manifest, market=None):
     if began.date().isoformat()!=round_day or ended.date().isoformat()!=round_day:return None
     # `round_id` time is a KST scan start marker, not the exchange closing bar.
     hhmmss=began.strftime('%H%M%S')
-    if hhmmss != r.group(2):return None
+    if hhmmss != r.group(2):
+        # KIS hybrid V1.4.3 creates round_id before persisting started_at.
+        # Observed production 20261208_090804_KRX began at 09:08:05.186094.
+        # Accept ONLY bounded forward creation lag backed by the same immutable
+        # READY scheduler envelope and nested producer manifest. Legacy or
+        # incomplete manifests retain exact matching; no request clock fallback.
+        inner=m.get('manifest')
+        if not isinstance(inner,dict):return None
+        version='MARKET_LEDGER_V1_4_3_HYBRID_FRESHNESS_SAFE'
+        tag=r.group(3)
+        slot=r.group(2)[:2]+':'+r.group(2)[2:4]+':'+tag
+        required={'round_id':rid,'ledger_version':version,'market':tag,
+                  'status':'READY','trigger':'scheduler','scheduled_slot':slot,
+                  'immutable':True}
+        for k,v in required.items():
+            if k=='immutable':
+                if m.get(k) is not True or inner.get(k) is not True:return None
+            elif m.get(k)!=v or inner.get(k)!=v:return None
+        if inner.get('trade_date') is not None and trade_date(inner['trade_date'])!=round_day:return None
+        if venue(m)!=tag or venue(inner)!=tag:return None
+        if is_snapshot_session(round_day) is not True:return None
+        try:
+            marker=datetime.strptime(r.group(1)+r.group(2),'%Y%m%d%H%M%S').replace(tzinfo=KST)
+        except ValueError:return None
+        lag=(began-marker).total_seconds()
+        if not 0<=lag<=5:return None
     return round_day
 
 def expected_closed_daily_date(manifest,current,market=None):

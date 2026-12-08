@@ -1,7 +1,7 @@
 name: NXT evidence regression
 on:
   push:
-    branches: ['fix/nxt-evidence-integrity-20261208']
+    branches: ['fix/nxt-evidence-integrity-20261208', 'fix/kis-manifest-clock-20261208', main]
   pull_request:
     branches: [main]
     paths:
@@ -28,7 +28,7 @@ jobs:
       - name: Compile and test original source
         run: |
           python -m compileall -q operations
-          python -m unittest operations.test_engine operations.test_v41 operations.test_candidate_integrity -v
+          python -m unittest operations.test_engine operations.test_v41 operations.test_candidate_integrity operations.test_lock_v17_readout operations.test_manifest_clock -v
       - name: Compose actual dashboard and apply build-time engine patches in disposable checkout
         run: |
           python - <<'PY'
@@ -61,7 +61,7 @@ jobs:
           from operations.nxt_lane_repair_r8_3_1 import apply
           _install_candidate_lifecycle(engine)
           apply(engine)
-          suite=unittest.defaultTestLoader.loadTestsFromName("operations.test_candidate_integrity")
+          suite=unittest.defaultTestLoader.loadTestsFromNames(["operations.test_candidate_integrity","operations.test_lock_v17_readout","operations.test_manifest_clock"])
           assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
           with tempfile.TemporaryDirectory() as td:
               ops=engine.Operations(td,history_path=Path(td)/"missing.db",fetch=lambda url: (_ for _ in ()).throw(AssertionError("unexpected network")))
@@ -70,3 +70,34 @@ jobs:
               code,board=ops.api("/api/operations/nxt-nextday")
               assert code==200 and board["status"]=="PENDING"
           PY
+      - name: Verify production date path and package original upload files
+        run: |
+          python - <<'PY'
+          from operations import engine as e
+          from operations.test_manifest_clock import actual_manifest
+          from operations.runtime_hotfix_v10 import apply
+          apply()
+          m=actual_manifest()
+          assert e.closed_trade_date_from_manifest(m,"KRX")=="2026-12-08"
+          assert e.expected_closed_daily_date(m,e.dt("2026-12-08T12:50:00+09:00"),"KRX")=="2026-12-07"
+          assert e.expected_closed_daily_date(m,e.dt("2026-12-08T15:35:00+09:00"),"KRX")=="2026-12-07"
+          assert e.expected_closed_daily_date(m,e.dt("2026-12-08T15:45:00+09:00"),"KRX")=="2026-12-08"
+          assert e.expected_closed_daily_date(m,e.dt("2026-12-10T12:50:00+09:00"),"KRX") is None
+          print("PRODUCTION_DATE_PATH_PASS")
+          PY
+          python - <<'PY'
+          import subprocess, zipfile
+          head=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+          paths=['operations/engine.py','operations/test_manifest_clock.py','.github/workflows/nxt-evidence-regression.yml']
+          with zipfile.ZipFile('/tmp/kis-manifest-clock-upload.zip','w',zipfile.ZIP_DEFLATED) as z:
+              for p in paths:
+                  z.writestr(p,subprocess.check_output(['git','show',head+':'+p]))
+          with zipfile.ZipFile('/tmp/kis-manifest-clock-upload.zip') as z:
+              assert z.testzip() is None and set(z.namelist())==set(paths)
+          print("PACKAGE_VERIFIED",head,len(paths))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kis-manifest-clock-verified-upload
+          path: /tmp/kis-manifest-clock-upload.zip
+          retention-days: 30
