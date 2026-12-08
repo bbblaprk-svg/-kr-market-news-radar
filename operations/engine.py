@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from .trading_calendar import recent_sessions, last_closed_session, is_snapshot_session
 from .universe_audit import classify_window, universe_membership_audit
+from .daily_history_evidence import history_scope
 from .candidate_integrity import verified_scope, data_hold, native_nxt_minute_proven
 from .candidate_integrity import evaluation_proven, miss_proof, lifecycle_event
 
@@ -1268,6 +1269,7 @@ class Operations:
                 universe_alignment_ok=source_audit.get('membership_matched') is True
                 authority_scope_ok=authority_scope_consistent(source_audit)
                 history_stale_symbols=history_ready_symbols=0
+                nxt_reference_ready=0; nxt_reference_pending=0
                 history_exception_symbols=0
                 history_exception_examples=[]
                 re25_window_ready=re25_window_exempt=re25_window_pending=0
@@ -1319,8 +1321,11 @@ class Operations:
                     # five-session history or 200-bar MA depth.
                     daily_history_ready=(daily_last_current and recent5_complete) if market=='KRX' else None
                     if daily_history_ready is True:history_ready_symbols+=1
-                    elif not (eligibility and eligibility.state=='STRUCTURAL_NOT_EVALUABLE'):
+                    elif market=='KRX' and not (eligibility and eligibility.state=='STRUCTURAL_NOT_EVALUABLE'):
                         history_stale_symbols+=1
+                    if market=='NXT':
+                        if krx_reference_day and recent5_complete:nxt_reference_ready+=1
+                        else:nxt_reference_pending+=1
                     if market=='NXT':
                         s=nxtrows.get(c,{})
                         if s:
@@ -1454,6 +1459,13 @@ class Operations:
                 coverage_complete=krx_daily_coverage if market=='KRX' else nxt_minute_coverage
                 meta=dict(status='READY' if coverage_complete else 'PENDING',source_path=path,scan_scope='ZERO_BASE_AUTHORITY_ALL_ROWS',source_code_policy='ALPHANUMERIC_6_ALLOWED',rows_scanned=len(rows),complete=complete,source_errors=errors,manifest=manifest,history_state=hstate,history_symbols=len(hist),history_latest_date=global_history_latest,history_expected_date=expected_daily,history_manifest_trade_date=manifest_trade_date,history_latest_verified=(krx_daily_coverage if market=='KRX' else None),history_date_matches_kis=(global_daily_current if market=='KRX' else None),history_calendar_source=('XKRX_SNAPSHOT_2025_2027' if market=='KRX' and recent else 'CALENDAR_UNVERIFIED' if market=='KRX' else 'NOT_APPLICABLE'),history_recent5_expected=(recent if market=='KRX' else []),history_re25_predecessor_date=(re25_reference_window[0] if market=='KRX' and len(re25_reference_window)==6 else None),history_coverage_complete=(krx_daily_coverage if market=='KRX' else None),history_repair=(self.local('history_repair_state') if market=='KRX' else {'status':'NOT_APPLICABLE','reason':'KRX_ONLY'}),history_ready_symbols=history_ready_symbols,history_stale_symbols=history_stale_symbols,history_structural_exception_symbols=history_exception_symbols,history_structural_exception_examples=history_exception_examples,history_universe_audit=source_audit,history_recent5_status=('COMPLETE_EVALUABLE_WITH_VERIFIED_EXCLUSIONS' if krx_daily_coverage and history_exception_symbols else 'COMPLETE' if krx_daily_coverage else 'PENDING'),recent5_dates=recent,re25_universe_status=('NOT_APPLICABLE' if market=='NXT' else 'COMPLETE_EVALUABLE_WITH_VERIFIED_EXCLUSIONS' if full_recent and complete and universe_alignment_ok and re25_window_pending==0 and re25_window_exempt>0 and re25_window_ready+re25_window_exempt==len(rows) else 'COMPLETE' if full_recent and complete and universe_alignment_ok and re25_window_pending==0 and re25_window_exempt==0 and re25_window_ready==len(rows) else 'PENDING_PARTIAL_HISTORY'),re25_evaluable_symbols=re25_window_ready,re25_structural_exception_symbols=re25_window_exempt,re25_pending_symbols=re25_window_pending,
                           pending_axes=dict(pending),lanes=lane_runtime_meta,scan_at=stamp(current),nxt_independent=True)
+                meta.update(history_scope(market,history_ready_symbols,history_stale_symbols,
+                    nxt_reference_ready if krx_reference_day else None,
+                    nxt_reference_pending if krx_reference_day else None,krx_reference_day))
+                if market=='NXT':
+                    meta.update(history_recent5_status='NOT_APPLICABLE',recent5_dates=[],
+                                nxt_session_evidence_status=nxt.get('status','PENDING'),
+                                nxt_session_rows=len(nxtrows),nxt_session_coverage_complete=nxt_minute_coverage)
                 market_meta[market]=meta
                 with self.store.connect() as con:con.execute('INSERT INTO cycles(at,market,status,payload) VALUES(?,?,?,?)',(stamp(current),market,meta['status'],json.dumps(clean(meta),ensure_ascii=False)))
             try:

@@ -12,6 +12,7 @@ import time
 from datetime import date, datetime, timedelta
 from .trading_calendar import recent_sessions, is_snapshot_session
 from .universe_audit import classify_window
+from .daily_history_evidence import exact_window_counts, exact_window_dates
 from pathlib import Path
 from .engine import now, stamp, code, expected_closed_daily_date, valid_code, number
 
@@ -37,6 +38,9 @@ class KRXHistoryRepair:
             'last_error':None, 'last_updated_code':None, 'asof':None,
             'cache_path':str(self.operations.history.path) if hasattr(self.operations,'history') else None,
             'input_complete':False, 'writes_verified':False,
+            'depth220_ready':None, 'depth220_pending':None, 'depth220_status':'PENDING',
+            'recent6_status':'PENDING', 'counter_scope':'CURRENT_INVENTORY_AND_BATCH; LEGACY_TOTALS_CUMULATIVE',
+            'batch_attempted':0, 'batch_recent_recovered':0, 'batch_depth_recovered':0,
         }
         # Only operational counters are restored. Never restore READY from a prior
         # process without rechecking the KIS manifest and actual SQLite bars.
@@ -148,7 +152,7 @@ class KRXHistoryRepair:
         if not hasattr(worker,'ls') or not hasattr(worker.store,'upsert'):
             # Legacy test adapter only; production requires native provider.
             return worker.bootstrap_one(symbol)
-        df=worker.ls.get_daily_bars(symbol,current.date()-timedelta(days=520),current.date())
+        df=worker.ls.get_daily_bars(symbol,expected-timedelta(days=520),expected)
         if df is None or df.empty:raise ValueError('LS_EOD_FETCH_EMPTY')
         good=[]
         for _,r in df.iterrows():
@@ -206,19 +210,31 @@ class KRXHistoryRepair:
             self._set(status='PENDING',reason='KIS_DUPLICATE_CODES',input_complete=False,asof=stamp(current));return self.snapshot()
         try:
             inv=self._store_inventory(worker,set(unique),required)
+            depth_days=recent_sessions(expected_s,220)
+            depth_counts=exact_window_counts(worker.store,depth_days) if depth_days and len(depth_days)==220 else None
         except Exception as exc:
             self._set(status='PENDING',reason='LS_CACHE_READ_ERROR',last_error=type(exc).__name__,asof=stamp(current))
             return self.snapshot()
         ready=0; missing=[];exempt=[];depth_lt_200=0;future_count=0
+        depth_targets=[];depth_exempt=set()
+        depth_ready=sum(depth_counts.get(c,0)==220 for c in unique) if depth_counts is not None else None
         for symbol,r in unique.items():
             last,nbar,valid_recent=inv.get(symbol,(None,0,set()))
+            if (depth_counts is not None and depth_counts.get(symbol,0)<220 and
+                    (r.get('listing_date_verified') is True or r.get('verified_suspension_periods'))):
+                seen=exact_window_dates(worker.store,depth_days,symbol)
+                if seen is not None and classify_window(r,depth_days,seen.get(symbol,set())).state=='STRUCTURAL_NOT_EVALUABLE':
+                    depth_exempt.add(symbol)
             if nbar<200:depth_lt_200+=1
             if last is not None and last>expected:
                 future_count+=1;continue
             eligibility=classify_window(r,required,valid_recent)
             # Missing days can be excused ONLY with explicit verified issuer
             # listing/suspension evidence, never from price/volume absence.
-            if last==expected and eligibility.state=='COMPLETE':ready+=1
+            if last==expected and eligibility.state=='COMPLETE':
+                ready+=1
+                if depth_counts is not None and depth_counts.get(symbol,0)<220 and symbol not in depth_exempt:
+                    depth_targets.append((symbol,r,last))
             elif eligibility.state=='STRUCTURAL_NOT_EVALUABLE':
                 exempt.append({'code':symbol,'reason':eligibility.reason,'missing_dates':list(eligibility.missing)})
             else:missing.append((symbol,r,last))
@@ -231,16 +247,28 @@ class KRXHistoryRepair:
         missing.sort(key=lambda z:(0 if z[2] else 1,0 if (number(z[1].get('market_cap_100m')) or 0)>=700 else 1,z[0]))
         audit=getattr(self.operations,'authority_audit',{}).get('KRX',{})
         alignment_ok=audit.get('membership_matched') is True
+        depth_targets.sort(key=lambda z:(0 if (number(z[1].get('market_cap_100m')) or 0)>=700 else 1,z[0]))
         done=not missing and alignment_ok
+        depth_pending=len(unique)-depth_ready-len(depth_exempt) if depth_ready is not None else None
         self._set(status=('READY_WITH_VERIFIED_EXCLUSIONS' if exempt else 'READY') if done else ('REPAIRING' if missing else 'PENDING'),
                   reason=('VERIFIED_EXCLUSIONS_NON_EVALUABLE' if exempt else 'ALL_ELIGIBLE_SYMBOLS_HAVE_CURRENT_LS_DAILY') if done else ('LS_DAILY_BARS_BEHIND_KIS' if missing else 'KIS_CROSS_SNAPSHOT_UNIVERSE_DELTA_UNVERIFIED'),
                   expected_date=expected_s,universe=len(unique),ready=ready,stale=len(missing),
                   structural_exempt=len(exempt),structural_exempt_examples=exempt[:40],
                   unverified_missing=len(missing),universe_audit=audit,
                   depth_lt_200=depth_lt_200,recent5_expected=required,input_complete=True,source=source,source_errors=errors,
+                  recent6_status=('COMPLETE_WITH_VERIFIED_EXCLUSIONS' if exempt else 'COMPLETE') if done else 'PENDING',
+                  inventory_asof=stamp(current),depth220_ready=depth_ready,depth220_pending=depth_pending,
+                  depth220_status=('COMPLETE_WITH_VERIFIED_EXCLUSIONS' if depth_exempt else 'COMPLETE') if depth_pending==0 and alignment_ok else 'PENDING',
+                  depth220_structural_exempt=len(depth_exempt) if depth_counts is not None else None,
+                  depth220_repair_targets=len(depth_targets),depth220_expected_sessions=220,
+                  batch_attempted=0,batch_recent_recovered=0,batch_depth_recovered=0,
                   asof=stamp(current),cache_path=str(source_path) if source_path else None)
-        eligible=[x for x in missing if time.monotonic()>=self.failed_until.get(x[0],0)]
-        if missing and not eligible:
+        recent_codes={z[0] for z in missing}
+        # Recent gaps first, then independent 220-session gaps. Never change broker pacing.
+        eligible=[x for x in missing+depth_targets if time.monotonic()>=self.failed_until.get(x[0],0)]
+        if depth_targets and not missing and eligible:
+            self._set(status='REPAIRING',reason='LS_220_SESSION_DEPTH_REPAIR',asof=stamp(current))
+        if (missing or depth_targets) and not eligible:
             self._set(status='PENDING',reason='LS_SYMBOL_RETRY_COOLDOWN',asof=stamp(current));return self.snapshot()
         try: n = int(max_calls if max_calls is not None else os.getenv('KRX_DAILY_REPAIR_BATCH','30'))
         except (ValueError,TypeError):n=30
@@ -255,14 +283,36 @@ class KRXHistoryRepair:
             try:
                 if self.busy():break
             except Exception:break
-            self._set(last_attempt_code=symbol,attempted=int(self.snapshot()['attempted'])+1,asof=stamp())
+            self._set(last_attempt_code=symbol,attempted=int(self.snapshot()['attempted'])+1,
+                      batch_attempted=int(self.snapshot()['batch_attempted'])+1,asof=stamp())
             try:
                 self._fetch_safe_krx_ohlc(worker,symbol,expected,current)
                 self._validate_latest(worker,symbol,expected,required)
                 consecutive=0
-                self._set(updated=int(self.snapshot()['updated'])+1,last_updated_code=symbol,
-                          ready=int(self.snapshot()['ready'])+1,stale=max(0,int(self.snapshot()['stale'])-1),
-                          last_error=None,writes_verified=True,asof=stamp())
+                snap=self.snapshot()
+                recent_fixed=symbol in recent_codes
+                changes=dict(updated=int(snap['updated'])+1,last_updated_code=symbol,
+                             ready=int(snap['ready'])+int(recent_fixed),
+                             stale=max(0,int(snap['stale'])-int(recent_fixed)),
+                             unverified_missing=max(0,int(snap['unverified_missing'])-int(recent_fixed)),
+                             batch_recent_recovered=int(snap['batch_recent_recovered'])+int(recent_fixed),
+                             last_error=None,writes_verified=True,asof=stamp())
+                if depth_counts is not None:
+                    checked=exact_window_counts(worker.store,depth_days,symbol)
+                    if checked is not None and checked.get(symbol,0)==220 and depth_counts.get(symbol,0)<220:
+                        changes.update(depth220_ready=int(snap['depth220_ready'])+1,
+                                       depth220_pending=max(0,int(snap['depth220_pending'])-1),
+                                       batch_depth_recovered=int(snap['batch_depth_recovered'])+1)
+                        if symbol in depth_exempt:
+                            depth_exempt.remove(symbol)
+                            changes['depth220_structural_exempt']=len(depth_exempt)
+                            changes['depth220_pending']=int(snap['depth220_pending'])
+                        if changes['depth220_pending']==0 and alignment_ok:changes['depth220_status']='COMPLETE_WITH_VERIFIED_EXCLUSIONS' if depth_exempt else 'COMPLETE'
+                    elif checked is not None and checked.get(symbol,0)<220:
+                        # A short listing or missing old candle is not a six-session failure.
+                        # Cool down deeper-only retries; keep scanning the remaining symbols.
+                        self.failed_until[symbol]=time.monotonic()+21600
+                self._set(**changes)
             except Exception as exc:
                 # A single unavailable stock (ordinary 404, suspension, or
                 # no matching six-session candles) must not halt all 2403.
@@ -270,7 +320,7 @@ class KRXHistoryRepair:
                 msg=str(exc).lower()
                 systemic=any(token in msg for token in ('http 429','http 500','http 502','http 503','http 504',
                         '503.html','timeout','timed out','connection refused','rate limit','quota',
-                        'http 401','http 403','access token'))
+                        'http 401','http 403','access token','invalid token','igw00121'))
                 consecutive=consecutive+1 if systemic else 0
                 self.failed_until[symbol]=time.monotonic()+1800
                 self._set(failed=int(self.snapshot()['failed'])+1,

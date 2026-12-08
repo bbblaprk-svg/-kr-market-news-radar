@@ -383,6 +383,9 @@ class TopdownRuntime:
         if len(bars) < 220 or bars[-1].get("date") != expected:
             return None
 
+        required_days = e.recent_sessions(expected, 220)
+        if not required_days or len(required_days) != 220:
+            return None
         x = pd.DataFrame(bars[-260:]).copy()
         required = {"open", "high", "low", "close", "volume"}
         if not required.issubset(x.columns):
@@ -394,7 +397,15 @@ class TopdownRuntime:
         x = x.dropna(
             subset=["open", "high", "low", "close", "volume"]
         ).reset_index(drop=True)
-        return x if len(x) >= 220 else None
+        # Recheck the exact window after numeric/structural validation, not before.
+        import numpy as np
+        cols = ["open", "high", "low", "close", "volume"]
+        x = x[np.isfinite(x[cols]).all(axis=1)]
+        x = x[(x.open > 0) & (x.high > 0) & (x.low > 0) & (x.close > 0) & (x.volume >= 0)
+              & (x.low <= x.open) & (x.low <= x.close) & (x.high >= x.open) & (x.high >= x.close)]
+        x = x.drop_duplicates(subset=["date"], keep=False)
+        x = x.sort_values("date").reset_index(drop=True)
+        return x if len(x) >= 220 and list(x["date"].tail(220)) == list(required_days) else None
 
     def _daily_prefilter(
         self,
@@ -412,7 +423,12 @@ class TopdownRuntime:
 
         key_col = "code" if "code" in light.columns else "symbol"
 
-        for _, r in light.iterrows():
+        for i, (_, r) in enumerate(light.iterrows(), 1):
+            # Publish completed evaluations, not planned work; every 50 symbols.
+            if i > 1 and (i-1) % 50 == 0:
+                self._stage("DAILY_PREFILTER", daily_target=len(light), daily_done=i-1,
+                            daily_history_pending=pending_history, daily_history_ready=i-1-pending_history,
+                            daily_pass=len(ready), daily_step1_rejected=rejected_step1, daily_no_chase=no_chase)
             c = _code(r.get(key_col))
             d = self._closed_daily(hist, c, current)
             if d is None:
