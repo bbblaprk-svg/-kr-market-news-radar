@@ -1,7 +1,7 @@
 name: NXT evidence regression
 on:
   push:
-    branches: ['fix/nxt-evidence-integrity-20261208']
+    branches: ['fix/nxt-evidence-integrity-20261208', 'fix/operations-lock-v17-20261208', main]
   pull_request:
     branches: [main]
     paths:
@@ -28,7 +28,7 @@ jobs:
       - name: Compile and test original source
         run: |
           python -m compileall -q operations
-          python -m unittest operations.test_engine operations.test_v41 operations.test_candidate_integrity -v
+          python -m unittest operations.test_engine operations.test_v41 operations.test_candidate_integrity operations.test_lock_v17_readout -v
       - name: Compose actual dashboard and apply build-time engine patches in disposable checkout
         run: |
           python - <<'PY'
