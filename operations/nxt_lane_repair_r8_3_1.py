@@ -353,7 +353,7 @@ def apply(e):
             kind = u.path.rsplit("/", 1)[-1]
 
             if kind == "nxt-nextday":
-                return 200,e.clean(nextday_watch(self,e,e.now()))
+                return 200,e.clean(nextday_watch(self,e,e.now(),retained=_compat_read_snapshot(self)))
             if market == "NXT" and kind == "board" and (lane is None or lane in SUPPORTED):
                 snap = _compat_read_snapshot(self)
                 if not isinstance(snap, dict):

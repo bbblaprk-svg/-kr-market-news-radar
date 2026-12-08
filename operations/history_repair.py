@@ -242,8 +242,8 @@ class KRXHistoryRepair:
         eligible=[x for x in missing if time.monotonic()>=self.failed_until.get(x[0],0)]
         if missing and not eligible:
             self._set(status='PENDING',reason='LS_SYMBOL_RETRY_COOLDOWN',asof=stamp(current));return self.snapshot()
-        try: n = int(max_calls if max_calls is not None else os.getenv('KRX_DAILY_REPAIR_BATCH','16'))
-        except (ValueError,TypeError):n=16
+        try: n = int(max_calls if max_calls is not None else os.getenv('KRX_DAILY_REPAIR_BATCH','30'))
+        except (ValueError,TypeError):n=30
         n=max(0,min(n,30))
         try: pace = float(pacing) if pacing is not None else max(3.0,float(os.getenv('KRX_DAILY_REPAIR_PACING_SECONDS','4.0')))
         except (ValueError,TypeError):pace=4.0

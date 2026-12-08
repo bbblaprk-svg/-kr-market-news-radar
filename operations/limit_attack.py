@@ -500,10 +500,17 @@ class LimitAttackTracker:
 
     def refresh(self, rows, current=None, contexts=None):
         current = current or datetime.now(KST)
+        from .engine import operational_trade_session, is_snapshot_session, venue
+        current=current.astimezone(KST)
         day = self._day(current)
+        if is_snapshot_session(day) is not True or operational_trade_session("KRX",current)!="KRX_REGULAR":
+            # Do not advance/reset/persist trading patterns on closed-session REST polling.
+            self.last_meta=dict(self.last_meta,status="SESSION_CLOSED",session_active=False,
+                last_session_update_at=self.last_meta.get("updated_at"),reference_only=True)
+            return dict(self.last_meta)
         normalized = {}
         for row in rows or []:
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or venue(row)!="KRX":
                 continue
             c = str(_pick(row, "code", "symbol") or "").strip().upper()
             if c.isdigit() and 0 < len(c) <= 6:
@@ -511,6 +518,16 @@ class LimitAttackTracker:
             if not c:
                 continue
             snap = _normalize(row, _context_for(c, contexts), current)
+            at=_dt(snap.get("price_asof"))
+            if not at or at.date()!=current.date() or operational_trade_session("KRX",at)!="KRX_REGULAR" or snap.get("quote_grade") not in ("EXCHANGE","REST_CURRENT"):continue
+            prior=self.states.get(c,{})
+            if prior.get("limit_attack_trade_date")==day:
+                before=_dt(prior.get("limit_attack_prev_at"))
+                if before and at<=before:continue
+                # A repeated REST response with no new cumulative volume cannot
+                # prove a new impulse/reacceleration or confirmation sample.
+                prev_vol=_num(prior.get("limit_attack_prev_volume"))
+                if snap.get("quote_grade")=="REST_CURRENT" and prev_vol is not None and (snap.get("volume") is None or snap["volume"]<=prev_vol):continue
             normalized[c] = snap
 
         # Same-sector synchronized strong peers, computed from the same live KRX snapshot.
@@ -563,6 +580,8 @@ class LimitAttackTracker:
         self.last_meta = {
             "status": "READY",
             "version": VERSION,
+            "session_active": True,
+            "reference_only": False,
             "updated_at": _stamp(current),
             "tracked": len(self.states),
             "alive": sum(counts.get(x, 0) for x in ALIVE_STATES),
@@ -586,6 +605,10 @@ class LimitAttackTracker:
             -(_num(r.get("change_pct")) or -999),
             r.get("code") or "",
         ))
+        if self.last_meta.get("session_active") is False:
+            rows=[dict(r,decision="PENDING",data_status="PENDING",classification="WATCH",
+                       entry_eligible=False,price_origin="EOD_RETAINED",
+                       limit_attack_entry_decision="SESSION_CLOSED_REFERENCE_ONLY") for r in rows]
         total = len(rows)
         return {
             "market": market,

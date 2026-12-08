@@ -83,7 +83,10 @@ def attach(app):
         for r in rows:
             c=code(r); bars=hist.get(c,[])
             if number(r.get('market_cap_100m')) is not None and number(r['market_cap_100m'])<700:continue
-            required=recent_sessions(bars[-1]['date'],cfg.min_rows) if bars else None
+            from . import engine as e
+            cutoff=e.last_closed_session(current)
+            bars=[b for b in bars if cutoff and b['date']<=cutoff]
+            required=recent_sessions(cutoff,cfg.min_rows) if cutoff else None
             if len(bars)<cfg.min_rows or not required or not set(required)<={z['date'] for z in bars}:missing.append(c);continue
             # Hash all of the evaluated bars, not only the last five; historic
             # corrections to older candles must invalidate native V1.7 cache.
@@ -96,7 +99,10 @@ def attach(app):
                 z=dict(prior[1])
             else:
                 try:
-                    x=pd.DataFrame(bars[-260:]).rename(columns={'date':'date'})
+                    # Native V17._read_history emits exactly these six columns.
+                    # Its add_indicators uses dropna() on all input columns.
+                    # Optional missing turnover must never delete real OHLCV rows.
+                    x=pd.DataFrame(bars[-260:],columns=['date','open','high','low','close','volume'])
                     # Cached actual trade dates only. Never append weekend/holiday synthetic bars.
                     x['date']=pd.to_datetime(x['date']).dt.strftime('%Y%m%d')
                     z=dict(V17.analyze_one(x,cfg,c,r.get('name',c)))
@@ -106,10 +112,13 @@ def attach(app):
                     v17_daily_cache[c]=(signature,dict(z))
                 except Exception:
                     missing.append(c);continue
-            if z.get('status') not in ('REJECT','HISTORY_FAIL'):
+            if z.get('status') in (None,'HISTORY_FAIL'):
+                missing.append(c)
+            elif z.get('status')=='REJECT':rejected.append(c)
+            else:
+                z['discovery_basis']='COMPLETED_DAILY_REFERENCE_ONLY'
                 result.append(z)
-            else:rejected.append(c)
-        return {'status':'READY','candidates':result,'generated_at':stamp(current),'universe_complete':not missing,'history_pending':len(missing),'evaluated_codes':[code(r) for r in result]+rejected,'rejected_count':len(rejected),'scope':'ZERO_BASE_ALL_KIS_ROWS_READONLY_V17'}
+        return {'status':'READY','candidates':result,'generated_at':stamp(current),'universe_complete':not missing,'history_pending':len(missing),'history_pending_codes':missing,'coverage_status':'PARTIAL_VERIFIED' if missing else 'READY','evaluated_codes':[code(r) for r in result]+rejected,'rejected_count':len(rejected),'scope':'ZERO_BASE_ALL_KIS_ROWS_READONLY_V17'}
     def nxt(rows,current):
         fn=app.get('_nxt_session_features'); out=[]; pending=0; evaluated=[]
         if not fn:return {'status':'PENDING','rows':[]}
@@ -188,5 +197,7 @@ def attach(app):
     ops.attach(alpha=alpha,news=news,v17=lambda:native('V17_ORIGINAL_BRIDGE'),v17_all=v17_all,fullmarket=lambda:native('FULLMARKET_V3_BRIDGE'),nxt=nxt,history_repair_state=repair.snapshot)
     from .v17_native_readout import install_native_readout
     install_native_readout(ops, app)
+    from .flow_evidence import install_flow_readout
+    install_flow_readout(ops,app)
     repair.start()  # isolated, session-aware, rate-limited EOD repair; native collectors untouched.
     return ops
