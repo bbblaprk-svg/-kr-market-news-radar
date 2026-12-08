@@ -188,7 +188,7 @@ def _corroborated_rest(row,current,fresh):
     from math import isfinite
     if row.get("quote_quality")!="REST_CURRENT" or row.get("timestamp_quality") not in ("REQUEST_TIMESTAMP","REQUEST_TIME_ONLY","REQUEST_TIME"):
         return False
-    if not fresh(row.get("price_asof"),current) or row.get("ls_crosscheck") is not True:
+    if not fresh(row.get("price_asof"),current) or row.get("ls_crosscheck") is not True or (row.get("market")=="NXT" and row.get("ls_venue")!="NXT"):
         return False
     p,lp=row.get("price"),row.get("ls_price")
     if not all(isinstance(v,(float,int)) and not isinstance(v,bool) and isfinite(v) and v>0 for v in (p,lp)) or abs(lp/p-1)>.005:
@@ -310,7 +310,7 @@ def _hvtb_patch_dashboard(html):
         ("직전 화면은 ", "마지막 정상 수신은 "),
         (" 수신 자료입니다.", "입니다. 현재 집중후보는 표시하지 않습니다."),
         ("function emptyStateMessage(){", "function emptyStateMessage(){\n if(!['events','outcomes','news'].includes(tab)&&!$('allRows').checked&&poolMeta.focus===0)return '<strong>현재 매수승인 집중후보 0건</strong><div class=\"cellnote\">감시 후보 '+esc(poolMeta.monitor??0)+'건 · 최신 후보는 표에 표시하며 매수는 미승인 상태입니다. '+(poolMeta.pending?'원장/일봉 검증 대기':'현재 진입 게이트 미충족')+'</div>';"),
-        ("board.filter(r=>tab==='news'||", "(board.concat($('allRows').checked||search?monitorRows:(poolMeta.focus===0?fallbackMonitorRows():[]))).filter(r=>tab==='news'||"),
+        ("board.filter(r=>tab==='news'||", "(Array.from(new Map(board.concat($('allRows').checked||search?monitorRows:(poolMeta.focus===0?fallbackMonitorRows():[])).map(r=>[r.market+':'+r.lane+':'+r.code,r])).values())).filter(r=>tab==='news'||"),
         ("if(!['news','events','outcomes'].includes(tab)&&!$('allRows').checked&&!search)source=source.filter(r=>!['EXCLUDED_SECURITY','EVENT_ONLY'].includes(r.live_board_state)&&(tab==='RE_EXPLOSION_25'||r.live_board_state!=='NO_CHASE'));", "if(!['news','events','outcomes'].includes(tab)&&!$('allRows').checked&&!search){if(poolMeta.focus===0){const fallbackCodes=new Set(fallbackMonitorRows().map(r=>String(r.code||'')));source=source.filter(r=>fallbackCodes.has(String(r.code||'')));}else{source=source.filter(r=>r.candidate_pool_group==='FOCUS');}}"),
         ("$('rowCount').textContent=shown.length+' / '+source.length+'건';", "$('rowCount').textContent=shown.length+' / '+source.length+'건';if(!['events','outcomes','news'].includes(tab)&&poolMeta.focus!==undefined){$('rowCount').textContent+=' · 집중 '+poolMeta.focus+' / 감시 '+poolMeta.monitor;if(poolMeta.focus===0&&!$('allRows').checked&&!search){const fb=fallbackMonitorRows();if(fb.length)$('rowCount').textContent+=' · 최근후보 '+fb.length+' 표시';}}"),
         ("'종목 클릭 → 승격 조건·무효화·데이터 검증 상세';", "'집중후보 '+(poolMeta.focus??'미확인')+'건 · 별도 감시 '+(poolMeta.monitor??'미확인')+'건 · 종목 클릭 → 검증 상세';"),
@@ -342,7 +342,7 @@ def _research_dashboard(html):
         ('monitorRows=b.value.monitor_rows||[];','monitorRows=b.value.monitor_rows||[];researchRows=b.value.research_rows||[];researchTotal=b.value.research_total||0;'),
         ('latestScan={};board=[];monitorRows=[];poolMeta={};events=[];','latestScan={};board=[];monitorRows=[];researchRows=[];researchTotal=0;poolMeta={};events=[];'),
         ('tab=t.dataset.tab;loaded=200;board=[];monitorRows=[];poolMeta={};render();','tab=t.dataset.tab;loaded=200;board=[];monitorRows=[];researchRows=[];researchTotal=0;poolMeta={};render();'),
-        ('catch(e){if(id!==requestId)return;board=[];monitorRows=[];poolMeta={pending:true};','catch(e){if(id!==requestId)return;poolMeta={...poolMeta,pending:true}; /* KEEP_LAST_GOOD_R5 */'),
+        ('catch(e){if(id!==requestId)return;board=[];monitorRows=[];poolMeta={pending:true};',"catch(e){if(id!==requestId)return;const hold=r=>({...r,classification:r.classification==='REJECT'?'REJECT':'WATCH',decision:'PENDING',data_status:'PENDING',entry_eligible:false,candidate_pool_group:'MONITOR',live_board_state:'DATA_HOLD',runtime_lane_state:'DATA_HOLD',quote_quality:'REST_STALE',gate_pending:[...new Set([...(r.gate_pending||[]),'SOURCE_REFRESH_PENDING'])]});board=board.map(hold);monitorRows=Array.from(new Map([...monitorRows,...board].map(r=>[r.market+':'+r.lane+':'+r.code,hold(r)])).values());poolMeta={...poolMeta,pending:true,focus:0,monitor:monitorRows.length}; /* KEEP_LAST_GOOD_R5 */"),
     ]
     for old,new in edits:
         if new in html:
@@ -617,7 +617,7 @@ def _install_candidate_lifecycle(e):
                 key=market+':'+lane+':'+row['code'];seen.add(key)
                 old=c.execute('SELECT * FROM candidates WHERE key=?',(key,)).fetchone()
                 prev=json.loads(old['payload']) if old else {}
-                source_proven=(complete is True or (isinstance(complete,(set,frozenset)) and row['code'] in complete))
+                source_proven=e.evaluation_proven(complete,row['code'])
                 _carry_candidate_runtime(row,prev,current,e,source_proven)
                 if old and not old['active'] and not source_proven:continue
                 if not source_proven:
@@ -628,6 +628,7 @@ def _install_candidate_lifecycle(e):
                            candidate_observed_at=at,candidate_miss_count=0 if source_proven else int(prev.get('candidate_miss_count') or 0),
                            candidate_stale=False if source_proven else (prev.get('candidate_stale') is True),
                            candidate_last_miss_at=None if source_proven else prev.get('candidate_last_miss_at'),
+                           candidate_last_miss_proof=None if source_proven else prev.get('candidate_last_miss_proof'),
                            candidate_lifecycle='CONFIRMED_THIS_CYCLE' if source_proven else 'OBSERVED_UNVERIFIED')
                 # Membership is also enforced before a signal/outcome is persisted.
                 # In particular, a same-episode INVALIDATED state must not become
@@ -640,11 +641,12 @@ def _install_candidate_lifecycle(e):
                         if lane=='HVTB_V1_6':row.update(hvtb_action_state='ACTION_WAIT',hvtb_action_reason=pool_reason)
                 state_keys=('classification','decision','upstream_state','gate_failures','gate_pending','spike_date','re25_runtime_state','candidate_stale')
                 changed=any(prev.get(k)!=row.get(k) for k in state_keys)
-                event='NEW' if not old or not old['active'] else ('EXIT' if source_proven and row['classification']=='REJECT' and prev.get('classification')!='REJECT' else 'REENTER' if source_proven and prev.get('candidate_stale') is True else 'CHANGE' if changed else 'HOLD')
+                event=e.lifecycle_event(old,prev,row,source_proven,changed)
                 occ=(old['occurrences'] if old else 0)+(event in ('NEW','REENTER'))
                 row.update(first_seen_at=old['first_at'] if old else at,occurred_at=at if source_proven and (changed or event in ('NEW','REENTER')) else prev.get('occurred_at',at),last_seen_at=at,occurrences=occ)
                 sid=old['signal_id'] if old else None
-                if row['classification']=='PRIME' and (not old or not old['active'] or prev.get('classification')!='PRIME'):
+                existing_signal=c.execute('SELECT status FROM outcomes WHERE id=?',(sid,)).fetchone() if sid else None
+                if row['classification']=='PRIME' and (not old or not old['active'] or prev.get('classification')!='PRIME') and not (old and old['active'] and existing_signal and existing_signal['status']=='TRACKING_SIGNAL'):
                     sid=key+':'+at
                     c.execute('INSERT OR IGNORE INTO outcomes(id,market,lane,code,name,entry_at,entry_price,stop,target,mfe,mae,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(sid,market,lane,row['code'],row['name'],at,row['entry_price'],row['stop_price'],row['target_price'],0,0,'TRACKING_SIGNAL'))
                 row['signal_id']=sid
@@ -655,18 +657,24 @@ def _install_candidate_lifecycle(e):
             for key,old in previous.items():
                 if key in seen:continue
                 p=json.loads(old['payload'])
-                fully_evaluated=complete is True or (isinstance(complete,(set,frozenset)) and old['code'] in complete)
+                fully_evaluated=e.evaluation_proven(complete,old['code'])
                 if not fully_evaluated:
+                    was=p.get('candidate_lifecycle')
                     p=e.data_hold(p,at=at,reason='SOURCE_INCOMPLETE')
-                    c.execute('UPDATE candidates SET payload=? WHERE key=?',(json.dumps(e.clean(p),ensure_ascii=False),key));continue
+                    c.execute('UPDATE candidates SET payload=? WHERE key=?',(json.dumps(e.clean(p),ensure_ascii=False),key))
+                    if was!=p.get('candidate_lifecycle'):
+                        c.execute('INSERT INTO events(at,market,lane,code,name,event,reason,payload) VALUES(?,?,?,?,?,?,?,?)',(at,market,lane,p['code'],p['name'],'DATA_HOLD','SOURCE_INCOMPLETE',json.dumps(self._event_snapshot(p),ensure_ascii=False)))
+                    continue
                 previous_miss_at=e.dt(p.get('candidate_last_miss_at'));scan_at=e.dt(at)
-                distinct=not(previous_miss_at and scan_at and scan_at<=previous_miss_at)
+                proof=e.miss_proof(complete,old['code'])
+                distinct=not(previous_miss_at and scan_at and scan_at<=previous_miss_at) and not(proof and proof==p.get('candidate_last_miss_proof'))
                 missed=min(max_misses,int(p.get('candidate_miss_count') or 0)+(1 if distinct else 0))
                 if missed<max_misses:
-                    p.update(classification='WATCH',decision='PENDING',data_status='PENDING',candidate_miss_count=missed,candidate_stale=False,candidate_last_miss_at=at if distinct else p.get('candidate_last_miss_at'),candidate_lifecycle='VERIFIED_MISS_'+str(missed),gate_pending=sorted(set(list(p.get('gate_pending') or [])+['CONFIRMED_RESCAN_NOT_SELECTED'])))
+                    p.update(classification='WATCH',decision='PENDING',data_status='PENDING',candidate_miss_count=missed,candidate_stale=False,candidate_last_miss_at=at if distinct else p.get('candidate_last_miss_at'),candidate_last_miss_proof=proof if distinct else p.get('candidate_last_miss_proof'),candidate_lifecycle='VERIFIED_MISS_'+str(missed),gate_pending=sorted(set(list(p.get('gate_pending') or [])+['CONFIRMED_RESCAN_NOT_SELECTED'])))
                     c.execute('UPDATE candidates SET payload=?,last_at=? WHERE key=?',(json.dumps(e.clean(p),ensure_ascii=False),at,key));continue
-                c.execute('UPDATE candidates SET active=0,last_at=? WHERE key=?',(at,key))
-                c.execute('INSERT INTO events(at,market,lane,code,name,event,reason,payload) VALUES(?,?,?,?,?,?,?,?)',(at,market,lane,p['code'],p['name'],'EXIT','VERIFIED_CODE_NOT_SELECTED_3_CYCLES',json.dumps(self._event_snapshot(p),ensure_ascii=False)))
+                p.update(classification='WATCH',decision='CANCEL',data_status='READY',candidate_miss_count=missed,candidate_stale=True,candidate_last_miss_at=at,candidate_last_miss_proof=proof,candidate_lifecycle='EXITED_VERIFIED')
+                c.execute('UPDATE candidates SET active=0,last_at=?,payload=? WHERE key=?',(at,json.dumps(e.clean(p),ensure_ascii=False),key))
+                c.execute('INSERT INTO events(at,market,lane,code,name,event,reason,payload) VALUES(?,?,?,?,?,?,?,?)',(at,market,lane,p['code'],p['name'],'EXIT','VERIFIED_CODE_NOT_SELECTED_'+str(max_misses)+'_CYCLES',json.dumps(self._event_snapshot(p),ensure_ascii=False)))
     e.Store.reconcile=reconcile
 
 

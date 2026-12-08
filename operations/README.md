@@ -173,3 +173,12 @@ This patch does **not** make existing LS bars current by changing dates. It only
 **5. Build-time tests.** Upload **all 10** files from the root of the V4.1 direct ZIP to `/operations` (not the repository root). The original Docker build command `python -m unittest operations.test_engine -q` now also runs `test_v41` tests imported by `test_engine`. A standalone local check is also available: `python -m unittest operations.test_v41 -q`. Do not delete unchanged `operations/__init__.py`, `install.py`, `persistence.py`; do not replace Dockerfile or render.yaml. If GitHub's mobile upload does not accept direct folder contents, download the ZIP, extract in the iPhone Files app, and upload the 10 internal files from the existing GitHub `operations/` directory.
 
 **Live limitation:** The modifications have been tested locally against the V4 source. No KIS/LS live writes or Render deploy was performed by these tests. Real unverified IPO/suspension dates and the 16-code cross-snapshot gap need authoritative metadata or a new consistent completed KIS round. Do **not** interpret PENDING as either zero signals or permission to trade.
+
+
+### NXT evidence integrity contract (2026-12-08)
+
+- KIS membership, current quote coverage and native minute evaluation are independent; missing values remain UNAVAILABLE/PENDING.
+- Current-version snapshots are validated at read time. EOD watch rows preserve their source prices and cannot be promoted to live entry. The native NXT post-acceleration board only authorizes an entry when the persistent registry has the same fresh venue/code/lane, all required gates PASS and the native 60-minute/RR gate passes. Proxy lanes are research/monitor only until their full independent entry contract is implemented.
+- Candidate misses are deduplicated by producer proof identity. OBSERVED, NEW, DATA_HOLD, INVALIDATED and EXIT have distinct meanings; missing data never constitutes EXIT.
+- `GET /api/operations/nxt-nextday` provides a persisted previous-session WATCH cohort and separate KRX observations, not an asserted EOD final-selection or BUY signal. Formal final selection and next-day entry strategy remain PENDING until explicitly integrated.
+- Run `python -m unittest operations.test_engine operations.test_v41 operations.test_candidate_integrity -q` and composed-dashboard/patch selftests before deployment. Do not merge/deploy until regression checks pass.

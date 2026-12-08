@@ -61,7 +61,7 @@ def _common(row):
 
 
 def _session_active(e, current):
-    if current.weekday() >= 5:
+    if current.weekday() >= 5 or (hasattr(e, "is_snapshot_session") and e.is_snapshot_session(current.date().isoformat()) is not True):
         return False
     hm = current.hour * 60 + current.minute
     start = 1000 if current.date().isoformat() == getattr(e, "SPECIAL_SESSION_DATE", "") else 930
@@ -103,7 +103,7 @@ def _alpha_map(self, e):
             for z in obj.get(key, []) or []:
                 if isinstance(z, dict):
                     c = e.code(z)
-                    if e.valid_code(c):
+                    if e.valid_code(c) and (e.venue(z) or e.venue(obj)) == "NXT":
                         out[c] = z
     return out
 
@@ -118,15 +118,17 @@ def _base(e, row, lane, current, reference_day=None):
         "code": c, "name": row.get("name") or c, "market": "NXT", "venue": "NXT",
         "lane": lane, "price": price, "change_pct": ch,
         "volume": _num(row.get("volume")), "turnover": _num(row.get("turnover")),
-        "price_asof": at, "signal_asof": at,
+        "price_asof": at, "signal_asof": None,
+        "price_source": row.get("source"), "price_origin": row.get("nxt_price_origin"),
         "timestamp_quality": e.pick(row, "source_timestamp_quality", "timestamp_quality"),
         "quote_quality": e.pick(row, "quality", "quote_quality"),
         "market_cap_100m": cap, "common_stock_confirmed": _common(row),
         "classification": "WATCH", "decision": "PENDING", "data_status": "PENDING",
         "selection_path": [lane, "NXT_R8"], "upstream_state": "WATCH",
-        "candidate_lifecycle": "CONFIRMED_THIS_CYCLE",
+        "candidate_lifecycle": "OBSERVED_UNVERIFIED",
         "live_board_state": "WATCH", "entry_phase": "NXT 독립판정 · 진입조건 확인 대기",
-        "news_gate": "CLEAR", "no_chase": bool(ch is not None and ch > 5),
+        "news_gate": "UNAVAILABLE", "no_chase": (None if ch is None else ch >= 10 if lane == "NXT_POST_ACCEL_LANE" else ch > 22 if lane == "LIMIT_ATTACK" else ch > 10 if lane == "HVTB_V1_6" else ch > 5),
+        "market_state": row.get("market_state"),
         "history_asof": reference_day, "history_expected_asof": reference_day,
         "history_reference_source": "KRX_COMPLETED_DAILY_REFERENCE_FOR_NXT_EXECUTION",
         "nxt_authority_source": "KIS_NXT_AUTHORITY",
@@ -209,13 +211,13 @@ def _build_snapshot(self, e, current, recovery=False):
         raw = rid[:8]
         day = raw[:4] + "-" + raw[4:6] + "-" + raw[6:] if len(raw)==8 and raw.isdigit() else None
 
-    qmap = {e.code(r):r for r in rows if isinstance(r,dict) and e.valid_code(e.code(r))}
+    qmap = {e.code(r):r for r in rows if isinstance(r,dict) and e.valid_code(e.code(r)) and e.venue(r)=="NXT"}
     codes = list(qmap)
     daily = _daily_metrics(hist, codes, day)
     alpha = _alpha_map(self, e)
     nxt_obj = self.local("nxt", rows, current)
     nxtrows = {e.code(z):z for z in (nxt_obj.get("rows",[]) if isinstance(nxt_obj,dict) else [])
-               if isinstance(z,dict) and e.valid_code(e.code(z))}
+               if isinstance(z,dict) and e.valid_code(e.code(z)) and e.venue(z)=="NXT"}
 
     lanes = {k:[] for k in SUPPORTED if k != "RS_HANDOFF"}
 
@@ -229,16 +231,15 @@ def _build_snapshot(self, e, current, recovery=False):
         if bars < 20 or ch is None or ch < 2.5:
             continue
         z = _base(e,r,"NXT_POST_ACCEL_LANE",current,day)
-        impulse = f.get("nxt_impulse_seen") is True
-        recompression = f.get("nxt_recompression_seen") is True
+        impulse = f.get("nxt_impulse_seen") if isinstance(f.get("nxt_impulse_seen"),bool) else None
+        recompression = f.get("nxt_recompression_seen") if isinstance(f.get("nxt_recompression_seen"),bool) else None
         reclaim = _num(f.get("nxt_reclaim_ratio"))
         accel = _num(f.get("nxt_volume_accel15"))
         turn = _num(f.get("nxt_turnover_accel15"))
         positive = _num(f.get("nxt_price15_pct"))
         hh = _num(f.get("nxt_high_hold60"))
-        reaccel = bool(reclaim is not None and reclaim>=.98 and positive is not None and positive>0 and
-                       ((accel is not None and accel>=1.5) or (turn is not None and turn>=1.4)))
-        highhold = bool(hh is not None and hh>=.985)
+        reaccel = (reclaim>=.98 and positive>0 and accel>=1.5 and turn>=1.4) if all(x is not None for x in (reclaim,positive,accel,turn)) else None
+        highhold = hh>=.985 if hh is not None else None
         no_chase = ch >= 10
         cls = "REJECT" if no_chase else ("ARMED" if all((impulse,recompression,reaccel,highhold)) else "WATCH")
         z.update(classification=cls,live_board_state=cls,upstream_state="NXT_NATIVE_SESSION",
@@ -248,7 +249,8 @@ def _build_snapshot(self, e, current, recovery=False):
                  nxt_reclaim_ratio=reclaim,nxt_volume_accel15=accel,nxt_turnover_accel15=turn,
                  no_chase=no_chase,gate_failures=["NO_CHASE"] if no_chase else [],
                  gate_pending=[] if cls=="ARMED" else ["NXT_FULL_SEQUENCE"],
-                 score=(4*sum((impulse,recompression,reaccel,highhold)) + min(ch,10)))
+                 signal_asof=f.get("signal_asof"),
+                 score=(4*sum(x is True for x in (impulse,recompression,reaccel,highhold)) + min(ch,10)))
         lanes["NXT_POST_ACCEL_LANE"].append(z)
 
     # V1.7: same completed daily signal logic, intersected with KIS NXT authority.
@@ -358,7 +360,7 @@ def _build_snapshot(self, e, current, recovery=False):
         hh=_num(f.get("nxt_high_hold60"))
         accel=_num(f.get("nxt_volume_accel15")); turn=_num(f.get("nxt_turnover_accel15"))
         threshold=max([x for x in (18,20,22,25) if ch is not None and ch>=x],default=None)
-        no_chase=bool(ch is not None and ch>22)
+        no_chase=(None if ch is None else ch>22)
         z.update(classification="ARMED" if state in ("CONTINUE_ARMED","LIMIT_ATTACK_ARMED","LIMIT_ATTACK") else "WATCH",
                  live_board_state=state,upstream_state=state,selection_path=["LIMIT_ATTACK","NXT_SESSION_LIMIT_PROXY_R8"],
                  limit_attack_state=state,limit_attack_threshold=threshold,
@@ -379,7 +381,7 @@ def _build_snapshot(self, e, current, recovery=False):
             items.sort(key=lambda z:z.get("proxy_score") or -999,reverse=True)
         else:
             items.sort(key=lambda z:(z.get("classification") in ("ARMED","PRE_EXPLOSION_ARMED"),z.get("change_pct") or -999),reverse=True)
-        lanes[lane]=items[:80]
+        lanes[lane]=items  # retain full discovery evidence; paginate only at API boundary
 
     rid=str(manifest.get("round_id") or "")
     trade_date=rid[:8]
@@ -393,7 +395,7 @@ def _build_snapshot(self, e, current, recovery=False):
         "authority_complete":bool(complete),"manifest":manifest,"reference_daily":day,
         "lanes":lanes,
     }
-    _save_snapshot(self,snap)
+    # Only the outermost R8.3.1 builder may publish a fully gated snapshot.
     return snap
 
 
@@ -442,7 +444,7 @@ def apply(e):
             self.runtime["nxt_r8_error"]=type(exc).__name__
         snap=_read_snapshot(self)
         self.runtime["nxt_r8"]={
-            "version":VERSION,"status":"READY" if isinstance(snap,dict) else "PENDING",
+            "version":VERSION,"status":"PENDING" if not isinstance(snap,dict) or not _session_active(e,t) or snap.get("trade_date")!=t.date().isoformat() or not e.fresh(snap.get("captured_at"),t,780) or snap.get("live_quote_complete") is not True or (snap.get("native_minute_series") or {}).get("universe_complete") is not True else "READY",
             "mode":snap.get("mode") if isinstance(snap,dict) else "UNAVAILABLE",
             "captured_at":snap.get("captured_at") if isinstance(snap,dict) else None,
             "authority_total":snap.get("authority_total") if isinstance(snap,dict) else 0,
@@ -456,11 +458,7 @@ def apply(e):
         kind=u.path.rsplit("/",1)[-1]
         if market=="NXT" and kind=="board" and lane in SUPPORTED:
             snap=_read_snapshot(self)
-            if snap is None:
-                try:
-                    snap=_build_snapshot(self,e,e.now(),True)
-                except Exception:
-                    snap=None
+            # The outer startup guard handles missing snapshots without network I/O.
             if isinstance(snap,dict):
                 try:
                     limit=max(20,min(10000,int((q.get("limit") or ["500"])[0])))
@@ -472,7 +470,7 @@ def apply(e):
                     offset=0
                 rows=_lane_rows(snap,lane)
                 total=len(rows); selected=rows[offset:offset+limit]
-                retained=not _session_active(e,e.now())
+                retained=not _session_active(e,e.now()) or snap.get("trade_date")!=e.now().date().isoformat()
                 return 200,e.clean({
                     "market":"NXT","rows":selected,"total":total,"offset":offset,
                     "status":"READY","scan":{

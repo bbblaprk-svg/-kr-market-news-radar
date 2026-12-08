@@ -1,5 +1,6 @@
 """Adapters use only existing local objects; never start a broker client or collect bars."""
-from .engine import Operations, number, code, dt, stamp, fresh, tri, valid_code
+from .engine import Operations, number, code, dt, stamp, fresh, tri, valid_code, venue
+from .candidate_integrity import native_nxt_minute_proven, native_nxt_timestamp
 from .trading_calendar import recent_sessions
 from pathlib import Path
 import json, hashlib, threading, os, sqlite3
@@ -110,26 +111,36 @@ def attach(app):
             else:rejected.append(c)
         return {'status':'READY','candidates':result,'generated_at':stamp(current),'universe_complete':not missing,'history_pending':len(missing),'evaluated_codes':[code(r) for r in result]+rejected,'rejected_count':len(rejected),'scope':'ZERO_BASE_ALL_KIS_ROWS_READONLY_V17'}
     def nxt(rows,current):
-        fn=app.get('_nxt_session_features'); out=[]; pending=0
+        fn=app.get('_nxt_session_features'); out=[]; pending=0; evaluated=[]
         if not fn:return {'status':'PENDING','rows':[]}
         for r in rows:
             c=code(r)
             # This native function only reads VOLUME_DIRECTION._series; no provider calls.
-            f=fn(c,dict(r))
-            if not f.get('nxt_bar_count'):pending+=1;continue
-            f.update(code=c,venue='NXT',name=r.get('name'),signal_asof=f.get('nxt_last_at'))
+            if venue(r)!='NXT':pending+=1;continue
+            try:
+                raw=fn(c,dict(r))
+            except Exception:
+                pending+=1;continue
+            if not isinstance(raw,dict) or not raw.get('nxt_bar_count') or venue(raw) not in (None,'NXT'):
+                pending+=1;continue
+            f=dict(raw)
+            f.update(code=c,venue='NXT',name=r.get('name'),signal_asof=native_nxt_timestamp(f.get('nxt_last_at')))
             span=number(f.get('nxt_span_minutes'));count=number(f.get('nxt_bar_count'))
-            enough=bool(span is not None and span>=60 and count is not None and count>=60 and (number(f.get('nxt_recent60_count')) or 0)>=60)
+            enough=native_nxt_minute_proven(f,current)
             reclaim=number(f.get('nxt_reclaim_ratio'));accel=number(f.get('nxt_volume_accel15'));hh=number(f.get('nxt_high_hold60'))
             turn=number(f.get('nxt_turnover_accel15'));positive=number(f.get('nxt_price15_pct'))
             f['reaccel_seen']=bool(reclaim>=.98 and accel>=1.5 and turn>=1.4 and positive>0) if all(x is not None for x in (reclaim,accel,turn,positive)) and enough else None
             f['high_hold60_confirmed']=hh>=.985 if hh is not None and enough else None
             f['price_hold']=f['high_hold60_confirmed']
-            f['gate_status']='PASS' if enough and f.get('nxt_impulse_seen') and f.get('nxt_recompression_seen') and f['reaccel_seen'] and f['high_hold60_confirmed'] else 'PENDING'
+            axes=[tri(f.get('nxt_impulse_seen')),tri(f.get('nxt_recompression_seen')),f['reaccel_seen'],f['high_hold60_confirmed']]
+            verified=enough and all(x is not None for x in axes)
+            if verified:evaluated.append(c)
+            else:pending+=1
+            f['gate_status']='PASS' if verified and all(axes) else 'FAIL' if verified else 'PENDING'
             p=number(r.get('price'));stop=number(f.get('nxt_local_low60'));target=number(f.get('nxt_session_high'))
             f.update(entry_price=p,stop_price=stop,stop_source='NXT_OBSERVED_LOCAL_LOW60' if stop else None,target_price=target if p and target and target>p else None,target_source='NXT_OBSERVED_SESSION_HIGH' if p and target and target>p else None)
             out.append(f)
-        return {'status':'READY','rows':out,'source_asof':None,'universe_complete':pending==0,'pending_series':pending}
+        return {'status':'READY' if rows and pending==0 else 'PENDING','rows':out,'source_asof':None,'universe_complete':bool(rows) and pending==0,'pending_series':pending,'evaluated_codes':evaluated}
     def news(market,current):
         obj=app.get('NEWS_IMPACT_SIDECAR');out={}
         if obj is None:return {'__meta__':{'status':'PENDING','reason':'SIDECAR_UNAVAILABLE'}}

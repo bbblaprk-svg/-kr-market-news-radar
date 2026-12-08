@@ -60,31 +60,39 @@ def _canonical_authority(self, e, live_rows, source_manifest, source_complete,
         lm = latest.get("manifest") or {}
         raw = latest.get("rows") or []
         authority = [r for r in raw
-                     if isinstance(r, dict) and e.valid_code(e.code(r))]
+                     if isinstance(r, dict) and e.valid_code(e.code(r)) and e.venue(r)=="NXT"]
         total = int(latest.get("total") or len(authority))
         expected = int(lm.get("expected_symbols") or
                        lm.get("attempted_symbols") or total or 0)
         unique = len({e.code(r) for r in authority}) == len(authority)
         ready = (
+            latest.get("market") in (None,"NXT") and lm.get("market") in (None,"NXT") and
             lm.get("status") == "READY" and total > 0 and
-            len(authority) == total and unique and
+            len(raw) == len(authority) == total and unique and
             (expected <= 0 or len(authority) == expected)
         )
         if ready:
             amap = {e.code(r): r for r in authority}
             if recovery:
-                rows = [dict(amap[c]) for c in amap]
+                rows = [dict(amap[c], nxt_price_origin="EOD_RETAINED", quality="REST_STALE") for c in amap]
             else:
                 lmap = {e.code(r): r for r in (live_rows or [])
-                        if isinstance(r, dict) and e.valid_code(e.code(r))}
+                        if isinstance(r, dict) and e.valid_code(e.code(r)) and e.venue(r)=="NXT"}
                 rows = []
                 overlaid = 0
                 for c, a in amap.items():
                     z = dict(a)
                     q = lmap.get(c)
-                    if q:
+                    # Never carry an EOD price under a live request timestamp.
+                    if q and e.number(q.get("price")) is not None and e.number(q.get("price"))>0:
+                        for k in ("price","current_price","change_rate","change_pct","volume","turnover","source_timestamp","source_timestamp_quality","quality","price_asof","foreign_net","institution_net","program_net","execution_strength","vwap","rvol"):
+                            z.pop(k,None)
                         z.update(q)
-                        overlaid += 1
+                        z["nxt_price_origin"]="LIVE_QUOTE"
+                        if q.get("source_timestamp") and q.get("quality") not in ("STALE","EXPIRED","REST_STALE"):
+                            overlaid += 1
+                    else:
+                        z.update(nxt_price_origin="EOD_RETAINED",quality="REST_STALE")
                     rows.append(z)
                 extras = sorted(set(lmap) - set(amap))
                 if extras:
@@ -98,7 +106,7 @@ def _canonical_authority(self, e, live_rows, source_manifest, source_complete,
                     )
             warnings.append("NXT_READY_AUTHORITY_LOCK:" + str(len(rows)))
             return (
-                rows, lm, True,
+                rows, lm, (not recovery and overlaid==len(rows) and source_complete),
                 "KIS_READY_AUTHORITY_EOD" if recovery else
                 "KIS_READY_AUTHORITY_MEMBERSHIP+KIS_LIVE_QUOTE_OVERLAY",
                 errors, warnings,
@@ -108,8 +116,7 @@ def _canonical_authority(self, e, live_rows, source_manifest, source_complete,
 
     # Fail closed: preserve R8's existing source result rather than inventing rows.
     warnings.append("NXT_READY_AUTHORITY_FALLBACK_EXISTING_SOURCE")
-    return (list(live_rows or []), source_manifest, bool(source_complete),
-            source_path, errors, warnings)
+    return ([], {}, False, source_path, errors+["NXT_READY_AUTHORITY_UNVERIFIED"], warnings)
 
 
 def _eod_high_hold(e, row):
@@ -316,11 +323,14 @@ def _build_snapshot_r81(self, e, current, recovery=False):
 
     rows = authority_meta.get("rows") or []
     qmap = {e.code(r): r for r in rows
-            if isinstance(r, dict) and e.valid_code(e.code(r))}
+            if isinstance(r, dict) and e.valid_code(e.code(r)) and e.venue(r)=="NXT"}
     snap["version"] = VERSION
     snap["authority_total"] = len(qmap)
     snap["authority_expected"] = authority_meta.get("expected")
     snap["source_warnings"] = authority_meta.get("warnings") or []
+    snap["authority_membership_complete"] = bool(rows)
+    snap["live_quote_count"] = sum(r.get("nxt_price_origin")=="LIVE_QUOTE" and e.fresh(r.get("source_timestamp"),current) and r.get("quality") not in ("STALE","EXPIRED","REST_STALE") for r in rows)
+    snap["live_quote_complete"] = bool(rows) and snap["live_quote_count"]==len(rows)
 
     # Diagnose whether the native in-memory NXT minute series survived restart.
     nxt_obj = self.local("nxt", rows, current)
@@ -329,6 +339,7 @@ def _build_snapshot_r81(self, e, current, recovery=False):
     snap["native_minute_series"] = {
         "status": nxt_obj.get("status") if isinstance(nxt_obj, dict) else "PENDING",
         "native_rows": len(native_rows),
+        "evaluated_count": len(set(nxt_obj.get("evaluated_codes") or [])) if isinstance(nxt_obj,dict) else 0,
         "pending_series": nxt_obj.get("pending_series") if isinstance(nxt_obj, dict) else None,
         "universe_complete": nxt_obj.get("universe_complete") if isinstance(nxt_obj, dict) else None,
     }
@@ -343,7 +354,6 @@ def _build_snapshot_r81(self, e, current, recovery=False):
         snap["v17_store_reference_count"] = v17_store_count
         snap["mode"] = "RECOVERED_EOD_PROXY"
 
-    _save_snapshot(self, snap)
     return snap
 
 

@@ -65,3 +65,127 @@ class CandidateIntegrityTests(unittest.TestCase):
     def test_unknown_scope_fails_closed(self):
         with self.assertRaises(ValueError):
             EvaluationEvidence('UNKNOWN','RE_EXPLOSION_25',frozenset(),True)
+
+
+class NxtEvidenceContractTests(unittest.TestCase):
+    def test_snapshot_rejects_mixed_venue_and_duplicates(self):
+        from .nxt_evidence_contract import snapshot_rows_valid
+        row={"market":"NXT","venue":"NXT","code":"005930"}
+        base={"trade_date":"2026-11-27","lanes":{"NXT_POST_ACCEL_LANE":[row]}}
+        self.assertTrue(snapshot_rows_valid(base))
+        self.assertFalse(snapshot_rows_valid(dict(base,lanes={"NXT_POST_ACCEL_LANE":[dict(row,venue="KRX")]})))
+        self.assertFalse(snapshot_rows_valid(dict(base,lanes={"NXT_POST_ACCEL_LANE":[row,row]})))
+    def test_eod_price_visible_but_never_entry(self):
+        from .nxt_evidence_contract import project_row
+        from . import engine as e
+        current=e.dt("2026-11-30T08:00:00+09:00")
+        row={"market":"NXT","venue":"NXT","code":"005930","lane":"NXT_POST_ACCEL_LANE","price":10000,"price_asof":"2026-11-27T19:50:00+09:00","quote_quality":"REST_CURRENT","classification":"PRIME","decision":"BUY","native_entry_gate_status":"PASS"}
+        result=project_row(row,None,e,current,False)
+        self.assertEqual(result["price"],10000)
+        self.assertEqual(result["quote_quality"],"REST_STALE")
+        self.assertEqual(result["decision"],"PENDING")
+        self.assertFalse(result["entry_eligible"])
+    def test_native_proof_rejects_prior_day_even_if_age_limit_large(self):
+        from datetime import datetime
+        current=datetime.fromisoformat("2026-11-30T16:30:00+09:00")
+        r={"venue":"NXT","nxt_last_at":"2026-11-27T19:50:00+09:00","nxt_bar_count":70,"nxt_span_minutes":69,"nxt_recent60_count":60}
+        self.assertFalse(native_nxt_minute_proven(r,current,999999))
+    def test_unknown_no_chase_does_not_pass(self):
+        from .nxt_lane_repair_r8_2 import _enforce_row
+        from datetime import datetime
+        current=datetime.fromisoformat("2026-11-27T19:00:00+09:00")
+        f={"venue":"NXT","nxt_last_at":"2026-11-27T18:59:00+09:00","gate_status":"PASS","nxt_bar_count":60,"nxt_span_minutes":60,"nxt_recent60_count":60,"entry_price":100,"stop_price":95,"target_price":112}
+        row={"classification":"ARMED","lane":"NXT_POST_ACCEL_LANE","no_chase":None}
+        z=_enforce_row(row,f,current)
+        self.assertEqual(z["gates"]["NO_CHASE"],"PENDING")
+        self.assertEqual(z["classification"],"WATCH")
+
+    def test_distinct_source_proof_not_wall_clock_retries(self):
+        import tempfile
+        from datetime import timedelta
+        from pathlib import Path
+        from . import engine as e
+        now=e.dt("2026-11-27T18:00:00+09:00")
+        with tempfile.TemporaryDirectory() as td:
+            store=e.Store(Path(td)/"db.sqlite")
+            row={"market":"NXT","lane":"NXT_POST_ACCEL_LANE","code":"005930","name":"test","classification":"WATCH","decision":"PENDING","gate_pending":[]}
+            store.reconcile("NXT",row["lane"],[row],{"005930":"a"},now)
+            for i in range(1,4):store.reconcile("NXT",row["lane"],[],{"005930":"b"},now+timedelta(minutes=i))
+            r=store.records("candidates","NXT")["rows"][0]["payload"]
+            self.assertEqual(r["candidate_miss_count"],1)
+            store.reconcile("NXT",row["lane"],[],{"005930":"c"},now+timedelta(minutes=4))
+            store.reconcile("NXT",row["lane"],[],{"005930":"d"},now+timedelta(minutes=5))
+            self.assertEqual(store.records("candidates","NXT")["total"],0)
+            event=store.records("events","NXT")["rows"][0]
+            self.assertEqual(event["event"],"EXIT")
+            self.assertEqual(event["payload"]["candidate_miss_count"],3)
+    def test_registry_observed_is_not_new_until_verified(self):
+        import tempfile
+        from pathlib import Path
+        from . import engine as e
+        now=e.dt("2026-11-27T18:00:00+09:00")
+        with tempfile.TemporaryDirectory() as td:
+            store=e.Store(Path(td)/"db.sqlite")
+            row={"market":"NXT","lane":"NXT_POST_ACCEL_LANE","code":"005930","name":"test","classification":"WATCH","decision":"PENDING","gate_pending":[]}
+            store.reconcile("NXT",row["lane"],[dict(row)],set(),now)
+            self.assertEqual(store.records("events","NXT")["rows"][0]["event"],"OBSERVED")
+            self.assertEqual(store.records("candidates","NXT")["rows"][0]["occurrences"],0)
+            store.reconcile("NXT",row["lane"],[dict(row)],{"005930":"a"},now)
+            self.assertEqual(store.records("events","NXT")["rows"][0]["event"],"NEW")
+            self.assertEqual(store.records("candidates","NXT")["rows"][0]["occurrences"],1)
+
+    def test_native_clock_normalizes_only_real_intraday_timestamp(self):
+        from .candidate_integrity import native_nxt_timestamp
+        from . import engine as e
+        self.assertEqual(native_nxt_timestamp("2026-11-27T18:59"),"2026-11-27T18:59:00+09:00")
+        self.assertIsNone(native_nxt_timestamp("2026-11-27"))
+        self.assertIsNone(e.dt("2026-11-27T18:59"))
+    def test_conflicting_market_tags_are_unusable(self):
+        from . import engine as e
+        self.assertIsNone(e.venue({"venue":"NXT","market":"KRX"}))
+        self.assertEqual(e.venue({"venue":"NXT","market":"KOSDAQ"}),"NXT")
+    def test_fresh_price_does_not_require_live_entry_eligibility(self):
+        from .nxt_evidence_contract import project_row
+        from . import engine as e
+        now=e.dt("2026-11-27T18:59:30+09:00")
+        row={"market":"NXT","venue":"NXT","code":"005930","lane":"NXT_POST_ACCEL_LANE","price":10000,"price_asof":"2026-11-27T18:59:00+09:00","quote_quality":"REST_CURRENT","classification":"WATCH"}
+        z=project_row(row,None,e,now,False)
+        self.assertEqual(z["price"],10000)
+        self.assertEqual(z["quote_quality"],"REST_CURRENT")
+        self.assertFalse(z["entry_eligible"])
+        self.assertEqual(z["decision"],"PENDING")
+
+
+    def test_entry_positive_and_negative_matrix(self):
+        from .nxt_evidence_contract import project_row, REQUIRED
+        from . import engine as e
+        now=e.dt("2026-11-27T18:59:30+09:00")
+        ts="2026-11-27T18:59:00+09:00"
+        src={"market":"NXT","venue":"NXT","code":"005930","lane":"NXT_POST_ACCEL_LANE","price":10000,"price_asof":ts,"quote_quality":"FRESH","classification":"ARMED","native_entry_gate_status":"PASS","no_chase":False}
+        reg=dict(src,classification="PRIME",decision="PRIME",data_status="READY",candidate_lifecycle="CONFIRMED_THIS_CYCLE",candidate_seen_at=ts,signal_asof=ts,timestamp_quality="EXCHANGE_TIMESTAMP",change_pct=3,stop_price=9700,target_price=10700,ls_price=10000,ls_venue="NXT",ls_asof=ts,ls_crosscheck=True,gates={k:"PASS" for k in REQUIRED})
+        self.assertTrue(project_row(src,reg,e,now,True)["entry_eligible"])
+        cases=[
+            {"market":"KRX"},{"candidate_lifecycle":"DATA_HOLD"},{"data_status":"PENDING"},
+            {"ls_venue":"KRX"},{"ls_asof":"2026-11-27T18:00:00+09:00"},{"ls_crosscheck":None},
+            {"ls_price":10100},{"runtime_no_chase":True},{"change_pct":10},{"change_pct":None},
+            {"stop_price":9400,"target_price":10500},{"price":10400},{"timestamp_quality":"REQUEST_TIMESTAMP"},
+            {"gates":dict(reg["gates"],NEWS="PENDING")},{"gates":dict(reg["gates"],MARKET_STATE="FAIL")}
+        ]
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                self.assertFalse(project_row(src,dict(reg,**overrides),e,now,True)["entry_eligible"])
+        newer=dict(src,price=11000,price_asof="2026-11-27T18:59:20+09:00",classification="REJECT",no_chase=True)
+        z=project_row(newer,reg,e,now,True)
+        self.assertFalse(z["entry_eligible"])
+        self.assertEqual(z["price"],11000)
+        self.assertFalse(project_row(src,reg,e,now,False)["entry_eligible"])
+
+    def test_zero_price_explicitly_unavailable(self):
+        from .nxt_evidence_contract import project_row
+        from . import engine as e
+        now=e.dt("2026-11-27T18:59:30+09:00")
+        row={"market":"NXT","venue":"NXT","code":"005930","lane":"NXT_POST_ACCEL_LANE","price":0,"price_asof":"2026-11-27T18:59:00+09:00"}
+        z=project_row(row,None,e,now,True)
+        self.assertIsNone(z["price"])
+        self.assertEqual(z["quote_quality"],"UNAVAILABLE")
+        self.assertFalse(z["entry_eligible"])
