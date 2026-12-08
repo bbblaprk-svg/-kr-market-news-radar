@@ -193,6 +193,39 @@ def fresh(at, current, seconds=180):
     d = dt(at)
     return d is not None and -5 <= (current-d).total_seconds() <= seconds
 
+def operational_trade_session(market, at):
+    if at.weekday() >= 5:
+        return None
+    special=at.date().isoformat()==SPECIAL_SESSION_DATE
+    s=at.hour*3600+at.minute*60+at.second+at.microsecond/1_000_000
+    if market=='KRX':
+        return 'KRX_REGULAR' if (36000 if special else 32400)<=s<=(59400 if special else 55800) else None
+    if market!='NXT':return None
+    if not special and 28800<=s<30600:return 'NXT_PRE'
+    if (36030 if special else 32430)<=s< (58800 if special else 55200):return 'NXT_MAIN'
+    if (60000 if special else 56400)<=s<72000:return 'NXT_AFTER'
+    return None
+
+def normalize_kis_live_trade(row, market):
+    """Project provable R2 trade events without altering the producer clocks."""
+    if (row.get('source_timestamp_quality')!='WS_RECEIVE_TIMESTAMP'
+        or venue(row)!=market or market not in ('KRX','NXT')
+        or row.get('live_origin')!='WS' or row.get('quality')!='LIVE'
+        or row.get('source')!=f'KIS_WS_{market}_TRADE'):
+        return row
+    receipt=dt(row.get('source_timestamp'))
+    event=dt(row.get('trade_event_timestamp'))
+    if not receipt or not event or receipt.date()!=event.date() or not 0<=(receipt-event).total_seconds()<=120:
+        return row
+    segment=operational_trade_session(market,event)
+    if segment is None or segment!=operational_trade_session(market,receipt):
+        return row
+    return {**row,'ws_receive_timestamp':row['source_timestamp'],
+            'source_timestamp':row['trade_event_timestamp'],
+            'source_timestamp_quality':'EXCHANGE_TIMESTAMP',
+            'ws_receive_timestamp_quality':'WS_RECEIVE_TIMESTAMP'}
+
+
 def runtime_quote_grade(row,current,seconds=180):
     at=row.get('source_timestamp')
     if not fresh(at,current,seconds):
@@ -226,6 +259,7 @@ def apply_runtime_quote(row,quote,current):
                volume=number(quote.get('volume')),turnover=number(quote.get('turnover')),
                price_asof=quote.get('source_timestamp'),
                timestamp_quality=quote.get('source_timestamp_quality'),
+               trade_event_timestamp=quote.get('trade_event_timestamp'),ws_receive_timestamp=quote.get('ws_receive_timestamp'),ws_receive_timestamp_quality=quote.get('ws_receive_timestamp_quality'),
                quote_quality=quote.get('quality'),
                runtime_quote_status='READY' if grade=='EXCHANGE' else 'REFERENCE_CURRENT',
                runtime_no_chase=(None if number(quote.get('change_rate')) is None else number(quote.get('change_rate'))>=10 if row.get('lane')=='NXT_POST_ACCEL_LANE' else number(quote.get('change_rate'))>5))
@@ -444,6 +478,7 @@ def re25_runtime_transition(row, quote, current):
         volume=volume,
         price_asof=q_at,
         timestamp_quality=q_quality,
+        trade_event_timestamp=quote.get('trade_event_timestamp'),ws_receive_timestamp=quote.get('ws_receive_timestamp'),ws_receive_timestamp_quality=quote.get('ws_receive_timestamp_quality'),
         quote_quality=quote.get('quality'),
         re25_state_refresh_at=stamp(current),
         re25_state_refresh_status='READY' if quote_grade=='EXCHANGE' else 'REFERENCE_CURRENT',
@@ -1016,7 +1051,7 @@ class Operations:
         if obj.get('market') not in (None,market):raise ValueError('LIVE_MARKET_MISMATCH')
         rows=obj.get('rows')
         if not isinstance(rows,list):raise ValueError('NO_LIVE_ROWS')
-        return [r for r in rows if isinstance(r,dict) and venue(r)==market and valid_code(code(r))]
+        return [normalize_kis_live_trade(r,market) for r in rows if isinstance(r,dict) and venue(r)==market and valid_code(code(r))]
 
     def refresh_candidate_states(self,current=None):
         if not self.lock.acquire(False):return {'status':'BUSY'}
@@ -1141,7 +1176,7 @@ class Operations:
             if obj.get('market') not in (None,market):raise ValueError('LIVE_MARKET_MISMATCH')
             original=obj.get('rows')
             if not isinstance(original,list):raise ValueError('NO_LIVE_ROWS')
-            rows=[r for r in original if isinstance(r,dict) and venue(r)==market and valid_code(code(r))]
+            rows=[normalize_kis_live_trade(r,market) for r in original if isinstance(r,dict) and venue(r)==market and valid_code(code(r))]
             total=number(obj.get('total'))
             complete=(total is not None and total>0 and len(original)==len(rows) and len(rows)==int(total) and len({code(r) for r in rows})==len(rows))
             if not complete:errors.append('LIVE_INCOMPLETE_OR_INVALID_IDENTIFIERS')
@@ -1181,7 +1216,7 @@ class Operations:
         hist=history_metrics(bars,reference_daily)
         out=dict(code=c,name=r.get('name') if r.get('name') and r.get('name')!=c else 'UNAVAILABLE',market=market,
             price=p,change_pct=number(r.get('change_rate')),turnover=number(r.get('turnover')),volume=number(r.get('volume')),
-            price_asof=q_at,timestamp_quality=r.get('source_timestamp_quality'),quote_quality=r.get('quality'),signal_asof=signal_at,signal_reference_date=trade_date(pick(signal,'signal_reference_date','signal_history_date','date')),
+            price_asof=q_at,timestamp_quality=r.get('source_timestamp_quality'),trade_event_timestamp=r.get('trade_event_timestamp'),ws_receive_timestamp=r.get('ws_receive_timestamp'),ws_receive_timestamp_quality=r.get('ws_receive_timestamp_quality'),quote_quality=r.get('quality'),signal_asof=signal_at,signal_reference_date=trade_date(pick(signal,'signal_reference_date','signal_history_date','date')),
             market_cap_100m=number(r.get('market_cap_100m')),common_stock_confirmed=common,
             source='KIS_AUTHORITY',price_source=r.get('source'),ls_source=ls.get('source','LS_READONLY_CACHE'),ls_asof=ls_at,ls_price=ls_price,ls_venue=venue(ls),ls_crosscheck=cross,
             foreign_net=number(r.get('foreign_net')),institution_net=number(r.get('institution_net')),program_net=number(r.get('program_net')),
