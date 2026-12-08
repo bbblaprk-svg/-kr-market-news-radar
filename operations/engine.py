@@ -1413,12 +1413,14 @@ class Operations:
                 mono=time.monotonic()
                 try:
                     if mono>=next_full:
-                        self.scan()
-                        next_full=time.monotonic()+self.candidate_refresh_seconds
-                        next_state=time.monotonic()+self.state_refresh_seconds
+                        result=self.scan()
+                        if not (isinstance(result,dict) and result.get('status')=='BUSY'):
+                            next_full=time.monotonic()+self.candidate_refresh_seconds
+                            next_state=time.monotonic()+self.state_refresh_seconds
                     elif mono>=next_state:
-                        self.refresh_candidate_states()
-                        next_state=time.monotonic()+self.state_refresh_seconds
+                        result=self.refresh_candidate_states()
+                        if not (isinstance(result,dict) and result.get('status')=='BUSY'):
+                            next_state=time.monotonic()+self.state_refresh_seconds
                 except Exception as exc:
                     # Preserve the last good market/scan payload. A transient
                     # SQLite/provider fault must not erase candidate metadata.

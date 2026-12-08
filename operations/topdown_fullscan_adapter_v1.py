@@ -5,7 +5,7 @@ from __future__ import annotations
 V1.4 audited fixes
 -------------------
 1) Discovery starts from the KIS KRX FULL_MASTER ledger and validates normalized symbols.
-2) TOPDOWN is serialized with both Operations and the native ALPHA500 run_scan loop.
+2) Only actual LS requests acquire shared broker guards; read-only discovery is independent.
 3) LS t8412 uses nday=0 with explicit sdate/edate, bounded retry, pacing and diagnostics.
 4) Daily/4H/LIVE data outages preserve the previous good episode snapshot.
 5) Verified daily rejection/NO_CHASE states are persisted so later re-entry is a
@@ -21,6 +21,7 @@ This adapter never writes the broker-owned /data/alpha500_bars.sqlite3 cache.
 """
 
 import functools
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -38,7 +39,7 @@ from . import engine as e
 from . import topdown_zero_base_fullscan_v2 as td
 
 
-VERSION = "TOPDOWN_ZERO_BASE_FULLSCAN_ADAPTER_V1_4_1_SYMBOL_COMPAT_20261201"
+VERSION = "TOPDOWN_ZERO_BASE_FULLSCAN_ADAPTER_V1_4_2_BROKER_SLOT_20261208"
 
 
 def _n(v):
@@ -145,7 +146,7 @@ class TopdownRuntime:
         self.lock = threading.Lock()
 
         # Existing Operations.scan()/refresh_candidate_states() already use this lock.
-        # The audited adapter deliberately shares it so Operations scans are serialized.
+        # Serialize only actual broker calls, not independent KIS/SQLite discovery.
         self.ops_lock = getattr(ops, "lock", None)
 
         # Dedicated lock shared with the native ALPHA500 run_scan wrapper.
@@ -541,6 +542,31 @@ class TopdownRuntime:
         except Exception:
             return None
 
+    @contextmanager
+    def _broker_slot(self, wait_seconds=2.0):
+        """Never retain one shared lock while waiting for the other.
+        Bound contention per request; failed acquisition is missing evidence.
+        """
+        if not self.native_scan_guard_installed or self.native_scan_lock is None or self.ops_lock is None:
+            raise RuntimeError("BROKER_GUARD_UNAVAILABLE")
+        deadline = time.monotonic() + max(0.0, wait_seconds)
+        while True:
+            if self.native_scan_lock.acquire(False):
+                got_ops = False
+                try:
+                    got_ops = self.ops_lock.acquire(False)
+                    if got_ops:
+                        yield
+                        return
+                finally:
+                    if got_ops:
+                        self.ops_lock.release()
+                    self.native_scan_lock.release()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("BROKER_SLOT_BUSY")
+            time.sleep(min(0.05, remaining))
+
     def _t8412(
         self,
         symbol: str,
@@ -653,15 +679,11 @@ class TopdownRuntime:
                         time.sleep(wait_for)
 
                     try:
-                        raw = ls._post_tr(
-                            getattr(
-                                ls,
-                                "chart_path",
-                                "/stock/chart",
-                            ),
-                            "t8412",
-                            body,
-                        )
+                        with self._broker_slot():
+                            raw = ls._post_tr(
+                                getattr(ls, "chart_path", "/stock/chart"),
+                                "t8412", body,
+                            )
                     finally:
                         self._last_t8412_request_monotonic = (
                             time.monotonic()
@@ -1090,8 +1112,6 @@ class TopdownRuntime:
 
         current = current or e.now()
         hist = None
-        native_lock_acquired = False
-        ops_lock_acquired = False
 
         prior_ready = None
         if isinstance(self.latest, dict):
@@ -1101,44 +1121,11 @@ class TopdownRuntime:
                 prior_ready = self.latest.get("last_good")
 
         try:
-            # HARD SERIALIZATION, layer 1: native ALPHA500 broker scan.
-            # install() wraps app.run_scan with this same lock.  We never use
-            # the app's short-lived STATE lock as a long broker mutex.
-            if (
-                not self.native_scan_guard_installed
-                or self.native_scan_lock is None
-                or not hasattr(self.native_scan_lock, "acquire")
-            ):
-                raise RuntimeError("NATIVE_SCAN_GUARD_UNAVAILABLE")
-            if not self.native_scan_lock.acquire(False):
-                self.latest = {
-                    "status": "WAITING",
-                    "version": VERSION,
-                    "stage": "WAITING_FOR_NATIVE_SCAN",
-                    "checked_at": e.stamp(current),
-                    "waiting_on": "NATIVE_SCAN_LOCK",
-                    "last_good": prior_ready,
-                }
-                self._save_latest()
-                return self.latest
-            native_lock_acquired = True
-
-            # HARD SERIALIZATION, layer 2: Operations full/state scan.
-            if self.ops_lock is None or not hasattr(self.ops_lock, "acquire"):
-                raise RuntimeError("OPERATIONS_LOCK_UNAVAILABLE")
-            if self.ops_lock is not None and hasattr(self.ops_lock, "acquire"):
-                if not self.ops_lock.acquire(False):
-                    self.latest = {
-                        "status": "WAITING",
-                        "version": VERSION,
-                        "stage": "WAITING_FOR_OPERATIONS",
-                        "checked_at": e.stamp(current),
-                        "waiting_on": "OPERATIONS_LOCK",
-                        "last_good": prior_ready,
-                    }
-                    self._save_latest()
-                    return self.latest
-                ops_lock_acquired = True
+            # KIS authority GET and SQLite read-only phases do not touch shared
+            # LS broker state or the Operations registry. Only _t8412 needs a
+            # shared broker slot. Keep the independent TOPDOWN self-lock.
+            if not self.native_scan_guard_installed or self.native_scan_lock is None or self.ops_lock is None:
+                raise RuntimeError("BROKER_GUARD_UNAVAILABLE")
 
             self.latest = {
                 "status": "RUNNING",
@@ -1147,6 +1134,7 @@ class TopdownRuntime:
                 "started_at": e.stamp(current),
                 "stage_at": e.stamp(current),
                 "progress": {},
+                "serialization_scope": "LS_T8412_REQUEST_ONLY",
                 "last_good": prior_ready,
             }
             self._save_latest()
@@ -1914,18 +1902,6 @@ class TopdownRuntime:
             if hist is not None and hasattr(hist, "close"):
                 try:
                     hist.close()
-                except Exception:
-                    pass
-
-            if ops_lock_acquired:
-                try:
-                    self.ops_lock.release()
-                except Exception:
-                    pass
-
-            if native_lock_acquired:
-                try:
-                    self.native_scan_lock.release()
                 except Exception:
                     pass
 

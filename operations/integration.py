@@ -186,5 +186,7 @@ def attach(app):
     repair_state=os.getenv('KRX_DAILY_REPAIR_STATE_PATH') or str(ops.store.path.parent/'krx_history_repair_state.json')
     repair=KRXHistoryRepair(ops,history_engine,native_busy,state_path=repair_state)
     ops.attach(alpha=alpha,news=news,v17=lambda:native('V17_ORIGINAL_BRIDGE'),v17_all=v17_all,fullmarket=lambda:native('FULLMARKET_V3_BRIDGE'),nxt=nxt,history_repair_state=repair.snapshot)
+    from .v17_native_readout import install_native_readout
+    install_native_readout(ops, app)
     repair.start()  # isolated, session-aware, rate-limited EOD repair; native collectors untouched.
     return ops
