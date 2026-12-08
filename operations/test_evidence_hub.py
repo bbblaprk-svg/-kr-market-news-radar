@@ -53,3 +53,16 @@ class EvidenceHubTests(unittest.TestCase):
         install_hub(ops,app)
         self.assertEqual(ops.api("/api/operations/engine-results?market=BAD")[0],400)
         self.assertEqual(ops.api("/api/other")[0],404)
+
+    def test_recovered_cycle_is_separate_from_live_runtime(self):
+        at="2026-12-08T19:47:00+09:00"
+        row={"market":"NXT","at":at,"status":"READY","payload":{"scan_at":at,"status":"READY","rows_scanned":443,"lanes":{"NXT_POST_ACCEL_LANE":{"status":"READY"}}}}
+        ops=SimpleNamespace(kis="http://test",runtime={},store=SimpleNamespace(records=lambda *a:{"rows":[row]}))
+        z=manifest(ops,{},"NXT",self.current)
+        self.assertEqual(z["engine_status"],"PENDING")
+        self.assertEqual(z["runtime_recovery_status"],"REFERENCE_ONLY")
+        self.assertEqual(z["last_recorded_cycle"]["metadata"]["rows_scanned"],443)
+        self.assertIsNone(z["sources"]["NXT_POST_ACCEL_LANE"]["producer_meta"])
+        self.assertEqual(z["sources"]["NXT_POST_ACCEL_LANE"]["historical_producer_meta"]["status"],"READY")
+        self.assertFalse(z["entry_eligible"])
+        self.assertEqual(ops.runtime,{})

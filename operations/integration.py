@@ -128,6 +128,8 @@ def attach(app):
                 result.append(z)
         payload={'status':'READY','candidates':result,'generated_at':stamp(current),'universe_complete':bool(rows) and not missing,'history_pending':len(missing),'history_pending_codes':missing,'coverage_status':'PARTIAL_VERIFIED' if missing else 'READY' if rows else 'PENDING','evaluated_codes':[code(r) for r in result]+rejected,'rejected_count':len(rejected),'scope':'ZERO_BASE_ALL_KIS_ROWS_READONLY_V17','input_count':len(rows),'excluded_cap_count':excluded_cap,'history_pending_reasons':dict(reasons),'reference_date':cutoff,'min_rows':cfg.min_rows,'entry_eligible':False}
         ops.v17_daily_reference=payload
+        from .result_recovery import save_daily
+        ops.v17_daily_reference_storage=save_daily(ops,payload,current)
         return payload
     def nxt(rows,current):
         fn=app.get('_nxt_session_features'); out=[]; pending=0; evaluated=[]
@@ -216,8 +218,13 @@ def attach(app):
     def api_daily_reference(raw_path):
         u=urlparse(raw_path)
         if u.path!='/api/operations/v17-daily-reference':return prior_api(raw_path)
+        from .result_recovery import load_daily
+        from .engine import now
         raw=getattr(ops,'v17_daily_reference',None)
-        if not isinstance(raw,dict):return 200,{'status':'PENDING','rows':[],'entry_eligible':False}
+        retained=load_daily(ops,now())
+        restored=not isinstance(raw,dict)
+        if restored:raw=retained
+        if not isinstance(raw,dict):return 200,{'status':'PENDING','rows':[],'entry_eligible':False,'reference_storage':getattr(ops,'v17_daily_reference_storage','NO_VERIFIED_REFERENCE')}
         q=parse_qs(u.query)
         try:
             offset=max(0,int((q.get('offset') or ['0'])[0]))
@@ -225,7 +232,11 @@ def attach(app):
         except (TypeError,ValueError):return 400,{'error':'INVALID_PAGINATION'}
         rows=raw.get('candidates') or []
         out={k:v for k,v in raw.items() if k not in ('candidates','history_pending_codes','evaluated_codes')}
-        out.update(status=raw['coverage_status'],total=len(rows),evaluated_count=len(raw.get('evaluated_codes') or []),
+        out.update(status='REFERENCE_ONLY' if restored else raw['coverage_status'],original_coverage_status=raw['coverage_status'],
+                   result_origin='RESTORED_LOCAL_REFERENCE' if restored else 'CURRENT_PROCESS_DAILY_REFERENCE',
+                   reference_storage=getattr(ops,'v17_daily_reference_storage','LOCAL_REFERENCE_READ' if retained else 'NO_VERIFIED_REFERENCE'),
+                   last_retained_reference=({'generated_at':retained.get('generated_at'),'reference_date':retained.get('reference_date'),'coverage_status':retained.get('coverage_status'),'total':len(retained.get('candidates') or [])} if retained else None),
+                   total=len(rows),evaluated_count=len(raw.get('evaluated_codes') or []),
                    rows=[dict(z,decision='PENDING',entry_eligible=False,price_origin='COMPLETED_DAILY_REFERENCE_ONLY') for z in rows[offset:offset+limit]],offset=offset,limit=limit)
         return 200,clean(out)
     ops.api=api_daily_reference
