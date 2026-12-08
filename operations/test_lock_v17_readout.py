@@ -75,6 +75,7 @@ class NativeReadoutTests(unittest.TestCase):
         self.assertEqual(self.read()["status"],"PENDING")
     def test_scope_unknown_not_fabricated(self):
         self.payload.pop("round_id")
+        self.payload["watch"]=[]  # isolate untagged row; tagged duplicate is valid evidence
         z=self.read()
         self.assertEqual(z["total"],1)
         self.assertEqual(z["status"],"PENDING")
