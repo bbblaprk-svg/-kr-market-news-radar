@@ -79,12 +79,23 @@ def attach(app):
         except ImportError:
             return {'status':'PENDING','error':'V17_MODULE_UNAVAILABLE'}
         if V17 is None:return {'status':'PENDING','error':'V17_ENGINE_UNAVAILABLE'}
+        from . import engine as e
         cfg=V17.Config(); result=[]; missing=[]; rejected=[]
+        from collections import Counter
+        reasons=Counter()
+        cutoff=e.last_closed_session(current)
+        required=recent_sessions(cutoff,cfg.min_rows) if cutoff else None
+        excluded_cap=0
         for r in rows:
             c=code(r); bars=hist.get(c,[])
-            if number(r.get('market_cap_100m')) is not None and number(r['market_cap_100m'])<700:continue
-            required=recent_sessions(bars[-1]['date'],cfg.min_rows) if bars else None
-            if len(bars)<cfg.min_rows or not required or not set(required)<={z['date'] for z in bars}:missing.append(c);continue
+            if number(r.get('market_cap_100m')) is not None and number(r['market_cap_100m'])<700:
+                excluded_cap+=1;continue
+            bars=[b for b in bars if cutoff and b['date']<=cutoff]
+            reason=('CALENDAR_UNVERIFIED' if not required else
+                    'INSUFFICIENT_DEPTH' if len(bars)<cfg.min_rows else
+                    'MISSING_REQUIRED_SESSION' if not set(required)<={z['date'] for z in bars} else None)
+            if reason:
+                missing.append(c);reasons[reason]+=1;continue
             # Hash all of the evaluated bars, not only the last five; historic
             # corrections to older candles must invalidate native V1.7 cache.
             digest=hashlib.blake2b(digest_size=16)
@@ -96,7 +107,10 @@ def attach(app):
                 z=dict(prior[1])
             else:
                 try:
-                    x=pd.DataFrame(bars[-260:]).rename(columns={'date':'date'})
+                    # Native V17._read_history emits exactly these six columns.
+                    # Its add_indicators uses dropna() on all input columns.
+                    # Optional missing turnover must never delete real OHLCV rows.
+                    x=pd.DataFrame(bars[-260:],columns=['date','open','high','low','close','volume'])
                     # Cached actual trade dates only. Never append weekend/holiday synthetic bars.
                     x['date']=pd.to_datetime(x['date']).dt.strftime('%Y%m%d')
                     z=dict(V17.analyze_one(x,cfg,c,r.get('name',c)))
@@ -104,12 +118,17 @@ def attach(app):
                     z['signal_reference_date']=bars[-1]['date']
                     z.pop('signal_asof',None)
                     v17_daily_cache[c]=(signature,dict(z))
-                except Exception:
-                    missing.append(c);continue
-            if z.get('status') not in ('REJECT','HISTORY_FAIL'):
+                except Exception as exc:
+                    missing.append(c);reasons['ANALYSIS_'+type(exc).__name__]+=1;continue
+            if z.get('status') in (None,'HISTORY_FAIL'):
+                missing.append(c);reasons['NATIVE_HISTORY_FAIL']+=1
+            elif z.get('status')=='REJECT':rejected.append(c)
+            else:
+                z['discovery_basis']='COMPLETED_DAILY_REFERENCE_ONLY'
                 result.append(z)
-            else:rejected.append(c)
-        return {'status':'READY','candidates':result,'generated_at':stamp(current),'universe_complete':not missing,'history_pending':len(missing),'evaluated_codes':[code(r) for r in result]+rejected,'rejected_count':len(rejected),'scope':'ZERO_BASE_ALL_KIS_ROWS_READONLY_V17'}
+        payload={'status':'READY','candidates':result,'generated_at':stamp(current),'universe_complete':bool(rows) and not missing,'history_pending':len(missing),'history_pending_codes':missing,'coverage_status':'PARTIAL_VERIFIED' if missing else 'READY' if rows else 'PENDING','evaluated_codes':[code(r) for r in result]+rejected,'rejected_count':len(rejected),'scope':'ZERO_BASE_ALL_KIS_ROWS_READONLY_V17','input_count':len(rows),'excluded_cap_count':excluded_cap,'history_pending_reasons':dict(reasons),'reference_date':cutoff,'min_rows':cfg.min_rows,'entry_eligible':False}
+        ops.v17_daily_reference=payload
+        return payload
     def nxt(rows,current):
         fn=app.get('_nxt_session_features'); out=[]; pending=0; evaluated=[]
         if not fn:return {'status':'PENDING','rows':[]}
@@ -188,5 +207,29 @@ def attach(app):
     ops.attach(alpha=alpha,news=news,v17=lambda:native('V17_ORIGINAL_BRIDGE'),v17_all=v17_all,fullmarket=lambda:native('FULLMARKET_V3_BRIDGE'),nxt=nxt,history_repair_state=repair.snapshot)
     from .v17_native_readout import install_native_readout
     install_native_readout(ops, app)
+    from .flow_evidence import install_flow_readout
+    install_flow_readout(ops,app)
+    # Independent raw completed-daily readout: never rescans on API access.
+    from urllib.parse import urlparse, parse_qs
+    from .engine import clean
+    prior_api=ops.api
+    def api_daily_reference(raw_path):
+        u=urlparse(raw_path)
+        if u.path!='/api/operations/v17-daily-reference':return prior_api(raw_path)
+        raw=getattr(ops,'v17_daily_reference',None)
+        if not isinstance(raw,dict):return 200,{'status':'PENDING','rows':[],'entry_eligible':False}
+        q=parse_qs(u.query)
+        try:
+            offset=max(0,int((q.get('offset') or ['0'])[0]))
+            limit=max(1,min(500,int((q.get('limit') or ['100'])[0])))
+        except (TypeError,ValueError):return 400,{'error':'INVALID_PAGINATION'}
+        rows=raw.get('candidates') or []
+        out={k:v for k,v in raw.items() if k not in ('candidates','history_pending_codes','evaluated_codes')}
+        out.update(status=raw['coverage_status'],total=len(rows),evaluated_count=len(raw.get('evaluated_codes') or []),
+                   rows=[dict(z,decision='PENDING',entry_eligible=False,price_origin='COMPLETED_DAILY_REFERENCE_ONLY') for z in rows[offset:offset+limit]],offset=offset,limit=limit)
+        return 200,clean(out)
+    ops.api=api_daily_reference
+    from .independent_result_hub import install_hub
+    install_hub(ops,app)
     repair.start()  # isolated, session-aware, rate-limited EOD repair; native collectors untouched.
     return ops

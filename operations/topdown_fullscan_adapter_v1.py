@@ -868,7 +868,7 @@ class TopdownRuntime:
     # ------------------------------------------------------------------
     # 4H proving
     # ------------------------------------------------------------------
-    def _four_hour_prove(self, items, current, cfg):
+    def _four_hour_prove(self, items, current, cfg, _retry_busy=True):
         proven = []
         pending = 0
         pending_codes = set()
@@ -876,7 +876,8 @@ class TopdownRuntime:
         zone_hits = 0
         error_samples = []
 
-        attempted_items = items
+        attempted_items = list(items)
+        busy_items = []
 
         for idx, z in enumerate(attempted_items, 1):
             try:
@@ -933,6 +934,8 @@ class TopdownRuntime:
             except Exception as exc:
                 pending += 1
                 pending_codes.add(str(z.get("code") or ""))
+                if str(exc) == "BROKER_SLOT_BUSY":
+                    busy_items.append(z)
                 if len(error_samples) < 12:
                     error_samples.append(
                         {
@@ -952,6 +955,26 @@ class TopdownRuntime:
                 four_hour_zone_hits=zone_hits,
             )
 
+        retried = recovered = 0
+        # A bounded second pass only for transient lock contention. No retry
+        # for rejected/insufficient history and no lock retained between calls.
+        if _retry_busy and busy_items:
+            retry_items = busy_items[:6]
+            retried = len(retry_items)
+            more, _, audit2, still_pending = self._four_hour_prove(
+                retry_items, current, cfg, _retry_busy=False)
+            recovered_codes = {str(z["code"]) for z in more}
+            recovered = len(recovered_codes)
+            proven.extend(more)
+            ready += recovered
+            pending -= recovered
+            zone_hits += sum(bool(z.get("zone_ok")) for z in more)
+            pending_codes -= recovered_codes
+            error_samples = [x for x in error_samples if str(x.get("symbol")) not in recovered_codes]
+            self._stage("FOUR_HOUR_PROVING",four_hour_target=len(attempted_items),
+                        four_hour_done=len(attempted_items),four_hour_ready=ready,
+                        four_hour_pending=pending,four_hour_zone_hits=zone_hits,
+                        broker_busy_retried=retried,broker_busy_recovered=recovered)
         hits = [z for z in proven if z.get("zone_ok")]
         hits.sort(
             key=lambda z: (
@@ -971,6 +994,8 @@ class TopdownRuntime:
             "four_hour_zone_hit_count": zone_hits,
             "four_hour_min_required_bars": 80,
             "four_hour_error_samples": error_samples,
+            "four_hour_broker_busy_retried": retried,
+            "four_hour_broker_busy_recovered": recovered,
             "live_proving_pool_count": len(hits),
         }, pending_codes
 

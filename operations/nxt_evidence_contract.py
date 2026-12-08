@@ -50,21 +50,24 @@ def _approved(row,registry,e,current,active):
 def project_row(src,registry,e,current,active):
     z=dict(src)
     z["discovery_classification"]=src.get("classification")
+    # Snapshot promotion authority and actual trading hours are independent.
+    # A partial live snapshot may still have a valid current observation.
+    session_open=bool(e.is_snapshot_session(current.date().isoformat()) is True and e.operational_trade_session("NXT",current))
     if registry and registry.get("market")=="NXT" and registry.get("code")==z.get("code") and registry.get("lane")==z.get("lane"):
         rp=e.dt(registry.get("price_asof"));sp=e.dt(z.get("price_asof"))
-        if rp and (not sp or rp>=sp) and e.fresh(registry.get("price_asof"),current) and registry.get("quote_quality") not in BAD and e.number(registry.get("price")) is not None and e.number(registry.get("price"))>0:
+        if session_open and rp and (not sp or rp>=sp) and e.fresh(registry.get("price_asof"),current) and registry.get("quote_quality") not in BAD and e.number(registry.get("price")) is not None and e.number(registry.get("price"))>0:
             for k in ("price","price_asof","timestamp_quality","quote_quality","price_source","change_pct","volume","turnover","runtime_quote_grade"):
                 z[k]=registry.get(k)
             z["price_origin"]="LIVE_QUOTE"
         for k in ("candidate_lifecycle","candidate_seen_at","candidate_miss_count","signal_id","occurrences","first_seen_at"):
             if k in registry:z[k]=registry[k]
     if e.number(z.get("price")) is None or e.number(z.get("price"))<=0:z["price"]=None
-    fresh=e.number(z.get("price")) is not None and e.number(z.get("price"))>0 and e.fresh(z.get("price_asof"),current) and z.get("quote_quality") not in BAD and z.get("price_origin")!="EOD_RETAINED"
+    fresh=session_open and e.number(z.get("price")) is not None and e.number(z.get("price"))>0 and e.fresh(z.get("price_asof"),current) and z.get("quote_quality") not in BAD and z.get("price_origin")!="EOD_RETAINED"
     observed_at=e.dt(z.get("price_asof"))
     prior_day=bool(observed_at and observed_at.date()<current.date())
     if not fresh:
         z["quote_quality"]="REST_STALE" if e.number(z.get("price")) is not None else "UNAVAILABLE"
-        z["price_origin"]="EOD_RETAINED" if prior_day else "STALE_REFERENCE"
+        z["price_origin"]="EOD_RETAINED" if prior_day or not session_open else "STALE_REFERENCE"
     if _approved(src,registry,e,current,active) and fresh:
         z.update(registry)
         z.update(venue="NXT",candidate_pool_group="FOCUS",entry_eligible=True,display_state="ACTION",price_origin="LIVE_QUOTE")
@@ -160,22 +163,49 @@ def retain_daily_watch(ops,snap):
     tmp.write_text(json.dumps({"trade_date":day,"captured_at":snap.get("captured_at"),"selection_status":"WATCH_COHORT_NOT_FINAL_BUY_SELECTION","rows":rows},ensure_ascii=False),encoding="utf-8")
     os.replace(tmp,p)
 
-def nextday_watch(ops,e,current):
+def nextday_origin(e,current):
+    """After NXT close select today's cohort for the NEXT trading session.
+    Before close use the previous closed exchange day, never KRX close alone."""
+    current=current.astimezone(e.KST)
+    today=current.date().isoformat()
+    if e.is_snapshot_session(today) is None:return None
+    if e.is_snapshot_session(today) is True and current.hour>=20:
+        return today
+    return e.last_closed_session(current.replace(hour=0,minute=0,second=0,microsecond=0))
+
+def nextday_watch(ops,e,current,retained=None):
     """No cross-venue price replacement; prior cohort fixed, current evidence separate."""
-    day=e.last_closed_session(current)
-    if not day or day==current.date().isoformat():
+    day=nextday_origin(e,current)
+    if not day:
         return {"status":"PENDING","reason":"PREVIOUS_TRADING_DAY_UNVERIFIED","rows":[]}
     try:
         p=Path(ops.store.path).parent/"nxt_daily_watch"/(day+".json")
         cohort=json.loads(p.read_text(encoding="utf-8"))
         if cohort.get("trade_date")!=day:raise ValueError("WRONG_DATE")
     except Exception:
-        return {"status":"PENDING","reason":"PREVIOUS_NXT_COHORT_UNAVAILABLE","origin_trade_date":day,"rows":[]}
+        # Recovery is discovery-only, from same-date validated retained evidence.
+        # Never synthesize a final selection, or replace a persisted cohort.
+        if not isinstance(retained,dict) or retained.get("trade_date")!=day or not snapshot_rows_valid(retained):
+            return {"status":"PENDING","reason":"PREVIOUS_NXT_COHORT_UNAVAILABLE","origin_trade_date":day,"rows":[]}
+        at=e.dt(retained.get("captured_at"))
+        if not at or at.date().isoformat()!=day or at>current:
+            return {"status":"PENDING","reason":"RETAINED_COHORT_CLOCK_UNVERIFIED","origin_trade_date":day,"rows":[]}
+        old_rows=[]
+        for r in retained.get("lanes",{}).get("NXT_POST_ACCEL_LANE",[]):
+            p_at=e.dt(r.get("price_asof"))
+            if r.get("classification")=="REJECT" or not p_at or p_at.date().isoformat()!=day or not (15*60+30<=p_at.hour*60+p_at.minute<20*60):continue
+            old_rows.append({"candidate_id":"NXT:"+day+":"+r["code"],"origin_trade_date":day,
+                "code":r["code"],"name":r.get("name"),"origin_market":"NXT","origin_price":r.get("price"),
+                "origin_price_asof":r.get("price_asof"),"origin_classification":r.get("classification"),
+                "origin_signal_asof":r.get("signal_asof")})
+        if not old_rows:return {"status":"PENDING","reason":"PREVIOUS_NXT_COHORT_UNAVAILABLE","origin_trade_date":day,"rows":[]}
+        cohort={"trade_date":day,"captured_at":retained.get("captured_at"),
+                "selection_status":"RETAINED_WATCH_NOT_FINAL_BUY_SELECTION","rows":old_rows}
     rows=[]
     registry=read_registry(ops,"KRX")
     for old in cohort.get("rows") or []:
         z=dict(old,decision="WAIT",data_status="PENDING",current_market="KRX",current_price=None,current_price_asof=None)
-        matches=[r for (_,c),r in registry.items() if c==old.get("code") and e.fresh(r.get("price_asof"),current) and r.get("timestamp_quality")=="EXCHANGE_TIMESTAMP" and r.get("quote_quality") not in BAD]
+        matches=[r for (_,c),r in registry.items() if day<current.date().isoformat() and c==old.get("code") and e.fresh(r.get("price_asof"),current) and r.get("timestamp_quality")=="EXCHANGE_TIMESTAMP" and r.get("quote_quality") not in BAD]
         if matches:
             r=max(matches,key=lambda r:e.dt(r.get("price_asof")))
             z.update(current_price=r.get("price"),current_price_asof=r.get("price_asof"))
