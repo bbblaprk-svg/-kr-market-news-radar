@@ -5,7 +5,7 @@ from pathlib import Path
 from operations.broker_minute_consumer import read_batch,shadow_evaluate,KST
 import re, sys, types
 container=Path(__file__).resolve().parents[1]/'Dockerfile.alpha500-onebox.txt'
-match=re.search(r"(?ms)^COPY .*VPA_LS_V2_EOF.*?\n(.*?)^VPA_LS_V2_EOF$",container.read_text(encoding='utf-8'))
+match=re.search(r"(?ms)^COPY [^\n]*VPA_LS_V2_EOF[^\n]*\n(.*?)^VPA_LS_V2_EOF$",container.read_text(encoding='utf-8'))
 if not match:
  raise RuntimeError('Cannot locate the Radar minute decision engine in its Dockerfile.')
 ref=types.ModuleType('_broker_minute_radar_reference')
@@ -43,3 +43,4 @@ class TestConsumer(unittest.TestCase):
   self.asof=self.asof.replace(hour=15,minute=35); self.assertEqual(self.read().status,'SESSION_WARMUP_OR_CLOSED')
  def test_date_no_reuse(self):
   self.asof=self.asof.replace(day=10);self.assertEqual(self.read().status,'MISSING_COMPLETED_MINUTES')
+
