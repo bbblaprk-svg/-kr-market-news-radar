@@ -194,3 +194,9 @@ if __name__=='__main__':
     print("RUNTIME_RESOURCE_GUARD_R2", resource_status)
 
     patch(sys.argv[1])
+
+    # Additive LS full-market feed: no new server or broker credentials.
+    from operations.ls_fullmarket_feed_v1 import inject_main as _inject_ls_fullmarket_main
+    print("LS_FULLMARKET_FEED_V1_HOOK", _inject_ls_fullmarket_main(sys.argv[1]))
+    result=unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.loadTestsFromName("operations.test_ls_fullmarket_feed_v1"))
+    if not result.wasSuccessful():raise RuntimeError("LS_FULLMARKET_FEED_TEST_FAILED")
