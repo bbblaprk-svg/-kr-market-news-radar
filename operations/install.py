@@ -111,8 +111,28 @@ def _install_sync_hook(source: str) -> str:
             '_us_pre_nxt_sync_install(_operations_engine)\n'
         )
         source=source.replace(anchor, hook, 1)
-    return _install_topdown_v2_hook(source)
+    return _install_minute_readback(_install_topdown_v2_hook(source))
 
+
+def _install_minute_readback(source):
+    mark='MINUTE_CHECKPOINT_READBACK_V1'
+    if mark in source:
+        return source
+    anchor='    def do_GET(self):\n        path = urlparse(self.path).path\n'
+    if source.count(anchor) != 1:
+        raise RuntimeError('Minute checkpoint GET anchor mismatch')
+    handler='\nclass Handler(BaseHTTPRequestHandler):\n'
+    if source.count(handler) != 1:
+        raise RuntimeError('Minute checkpoint Handler anchor mismatch')
+    setup=('\n# '+mark+'\n'
+           'from operations.minute_readback import Reader as _MinuteCheckpointReader\n'
+           '_MINUTE_CHECKPOINT_READER = _MinuteCheckpointReader(globals().get("VOLUME_DIRECTION"))\n')
+    route=('        if path == "/api/operations/minute-checkpoint":\n'
+           '            from urllib.parse import parse_qs as _minute_parse_qs\n'
+           '            _market = _minute_parse_qs(urlparse(self.path).query).get("market", [""])[0]\n'
+           '            _status, _data = _MINUTE_CHECKPOINT_READER.read(_market)\n'
+           '            return self._json(_status, _data)\n')
+    return source.replace(handler,setup+handler,1).replace(anchor,anchor+route,1)
 
 def patch(path):
     p=Path(path); s=p.read_text(encoding='utf-8')
@@ -155,6 +175,7 @@ def patch(path):
         raise RuntimeError('GET anchor mismatch')
     routes='        # OPERATIONS_PROJECTION_V1_ROUTES: same process, no collector mutation.\n        if path in {"/", "/operations"}:\n            return self._html(200, __import__(\'pathlib\').Path(\'/app/operations/dashboard.html\').read_text(encoding=\'utf-8\'))\n        if path == "/legacy":\n            return self._dashboard()\n        if path.startswith("/api/operations/"):\n            try:\n                status, payload = OPERATIONS.api(self.path)\n                return self._json(status, payload)\n            except Exception as exc:\n                return self._json(503, {"status":"PENDING", "error":type(exc).__name__})\n'
     s=s.replace(anchor,anchor+routes,1)
+    s=_install_minute_readback(s)
 
     anchor='    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)\n'
     if s.count(anchor)!=1:
