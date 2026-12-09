@@ -55,9 +55,18 @@ class KRXHistoryRepair:
         except (OSError,ValueError,TypeError):pass
 
     @staticmethod
+    def early_eod(current):
+        # Opt in only after observing shared LS rate budget during NXT.
+        # Never change the native venue or derive a candle from a quote.
+        enabled=os.getenv('KRX_DAILY_EARLY_EOD_ENABLED','false').strip().lower() in ('1','true','yes','on')
+        return (enabled and current.weekday()<5
+                and is_snapshot_session(current.date().isoformat()) is True
+                and 15*60+45 <= current.hour*60+current.minute < 21*60)
+
+    @staticmethod
     def allowed(current):
-        # Weekend or weekday 21:00-08:00 only. Avoid KRX regular, NXT pre/after.
-        return current.weekday() >= 5 or current.hour < 8 or current.hour >= 21
+        return (current.weekday() >= 5 or current.hour < 8 or current.hour >= 21
+                or KRXHistoryRepair.early_eod(current))
 
     def snapshot(self):
         with self.lock:return dict(self.state)
@@ -146,7 +155,7 @@ class KRXHistoryRepair:
         return last
 
     @classmethod
-    def _fetch_safe_krx_ohlc(cls,worker,symbol,expected,current):
+    def _fetch_safe_krx_ohlc(cls,worker,symbol,expected,current,lookback_days=520):
         """Repair-only full lookback; no global env changes or synthetic bars.
 
         Validate the provider's actual t8410 OHLCV before upserting to the
@@ -155,7 +164,7 @@ class KRXHistoryRepair:
         if not hasattr(worker,'ls') or not hasattr(worker.store,'upsert'):
             # Legacy test adapter only; production requires native provider.
             return worker.bootstrap_one(symbol)
-        df=worker.ls.get_daily_bars(symbol,expected-timedelta(days=520),expected)
+        df=worker.ls.get_daily_bars(symbol,expected-timedelta(days=lookback_days),expected)
         if df is None or df.empty:raise ValueError('LS_EOD_FETCH_EMPTY')
         good=[]
         for _,r in df.iterrows():
@@ -300,10 +309,11 @@ class KRXHistoryRepair:
         if missing and not recent_eligible:
             self._set(status='PENDING',reason='LS_SYMBOL_RETRY_COOLDOWN',asof=stamp(current))
             return self.snapshot()
-        eligible=recent_eligible+depth_eligible
+        early=self.early_eod(current)
+        eligible=recent_eligible if early else recent_eligible+depth_eligible
         try: n = int(max_calls if max_calls is not None else os.getenv('KRX_DAILY_REPAIR_BATCH','30'))
         except (ValueError,TypeError):n=30
-        n=max(0,min(n,30))
+        n=max(0,min(n,8 if early else 30))
         try: pace = float(pacing) if pacing is not None else max(3.0,float(os.getenv('KRX_DAILY_REPAIR_PACING_SECONDS','4.0')))
         except (ValueError,TypeError):pace=4.0
         pace=max(0.0,pace)
@@ -319,7 +329,10 @@ class KRXHistoryRepair:
                       batch_attempted=int(self.snapshot()['batch_attempted'])+1,
                       depth220_batch_attempted=int(self.snapshot()['depth220_batch_attempted'])+int(depth_only),asof=stamp())
             try:
-                self._fetch_safe_krx_ohlc(worker,symbol,expected,current)
+                if early:
+                    self._fetch_safe_krx_ohlc(worker,symbol,expected,current,lookback_days=30)
+                else:
+                    self._fetch_safe_krx_ohlc(worker,symbol,expected,current)
                 self._validate_latest(worker,symbol,expected,required)
                 consecutive=0
                 snap=self.snapshot()
@@ -393,7 +406,7 @@ class KRXHistoryRepair:
                     wait=900 if result['reason'] in (
                         'LS_BROKER_CIRCUIT_OPEN','LS_HISTORY_ADAPTER_UNAVAILABLE',
                         'KIS_UNIVERSE_OR_COMPLETED_DAY_UNVERIFIED','LS_SYMBOL_RETRY_COOLDOWN'
-                    ) else 45 if result['status']=='REPAIRING' else 600
+                    ) else 45 if result['status']=='REPAIRING' else 60 if result['reason']=='NATIVE_SCAN_RUNNING' and self.early_eod(self.clock()) else 600
                 except Exception as exc:
                     self._set(status='PENDING',reason='UNEXPECTED_REPAIR_EXCEPTION',last_error=type(exc).__name__,asof=stamp())
                     wait=900
