@@ -176,6 +176,31 @@ def closed_trade_date_from_manifest(manifest, market=None):
         if not 0<=lag<=5:return None
     return round_day
 
+def split_snapshot_base_reference_rows(live_rows, latest_rows, latest_manifest, market):
+    """Separate stale snapshot seed rows outside a verified KIS READY universe.
+
+    Only an explicit SNAPSHOT_BASE row whose source clock predates the verified
+    READY round and whose code is absent from that round is reference-only. Any
+    current row, unclocked row, or row present in the READY membership is kept.
+    """
+    if not closed_trade_date_from_manifest(latest_manifest, market):
+        return list(live_rows or []), []
+    started=dt((latest_manifest or {}).get('started_at'))
+    if started is None:
+        return list(live_rows or []), []
+    latest_codes={code(r) for r in (latest_rows or [])
+                  if isinstance(r,dict) and venue(r)==market and valid_code(code(r))}
+    authority_rows=[]; reference_rows=[]
+    for row in live_rows or []:
+        if not isinstance(row,dict):
+            authority_rows.append(row); continue
+        c=code(row); source_at=dt(row.get('source_timestamp'))
+        is_old_snapshot_seed=(str(row.get('quality') or '').upper()=='SNAPSHOT_BASE'
+                              and venue(row)==market and c not in latest_codes
+                              and source_at is not None and source_at < started)
+        (reference_rows if is_old_snapshot_seed else authority_rows).append(row)
+    return authority_rows,reference_rows
+
 def expected_closed_daily_date(manifest,current,market=None):
     """Only accept the most recently *closed* XKRX trading session.
 
@@ -1177,22 +1202,31 @@ class Operations:
             if obj.get('market') not in (None,market):raise ValueError('LIVE_MARKET_MISMATCH')
             original=obj.get('rows')
             if not isinstance(original,list):raise ValueError('NO_LIVE_ROWS')
-            rows=[normalize_kis_live_trade(r,market) for r in original if isinstance(r,dict) and venue(r)==market and valid_code(code(r))]
+            wire_rows=[normalize_kis_live_trade(r,market) for r in original if isinstance(r,dict) and venue(r)==market and valid_code(code(r))]
             total=number(obj.get('total'))
-            complete=(total is not None and total>0 and len(original)==len(rows) and len(rows)==int(total) and len({code(r) for r in rows})==len(rows))
+            complete=(total is not None and total>0 and len(original)==len(wire_rows) and len(wire_rows)==int(total) and len({code(r) for r in wire_rows})==len(wire_rows))
             if not complete:errors.append('LIVE_INCOMPLETE_OR_INVALID_IDENTIFIERS')
-            audit=universe_membership_audit(rows,completed_rows,len(original),int(completed.get('total') or 0) if isinstance(completed,dict) else 0,manifest)
+            if completed_ok:
+                authority_rows,reference_rows=split_snapshot_base_reference_rows(wire_rows,completed_rows,manifest,market)
+            else:
+                authority_rows,reference_rows=wire_rows,[]
+            latest_total=int(completed.get('total') or 0) if isinstance(completed,dict) else 0
+            audit=universe_membership_audit(authority_rows,completed_rows,len(authority_rows),latest_total,manifest)
+            audit.update(live_reported_total=int(total) if total is not None else None,
+                         live_authority_total=len(authority_rows),
+                         snapshot_base_reference_rows_excluded=len(reference_rows),
+                         snapshot_base_reference_examples=[code(r) for r in reference_rows[:20]])
             self.authority_audit[market]=audit
             if audit['status']=='PENDING_CROSS_SNAPSHOT_MEMBERSHIP_DIFF':
                 # A 2403-row live set and a 2387-row immutable round are NOT the
                 # same sample. Keep all live codes in discovery, but never claim
                 # full-universe event completeness without reconciliation.
                 errors.append('KIS_CROSS_SNAPSHOT_UNIVERSE_DELTA_UNVERIFIED')
-            if complete: return rows,manifest,True,'/api/ledger/live/rows + latest/manifest',errors
+            if complete: return authority_rows,manifest,True,'/api/ledger/live/rows + latest/manifest',errors
             if completed_ok:
                 errors.append('FALLBACK_LAST_KIS_READY_NOT_LIVE')
                 return completed_rows,manifest,False,'/api/ledger/latest/rows',errors
-            return rows,manifest,False,'/api/ledger/live/rows',errors
+            return authority_rows,manifest,False,'/api/ledger/live/rows',errors
         except Exception as e:
             errors.append('KIS_LIVE:'+type(e).__name__)
             if completed_ok:

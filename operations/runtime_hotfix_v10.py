@@ -47,11 +47,8 @@ def _set_storage_guards() -> None:
 
 
 def _cap_ceiling():
-    """Configurable upper cap in 억원; V12 supplemental-lane default is retained."""
-    try:
-        return max(700, int(os.getenv("OPS_MID_SMALL_CAP_MAX_100M", "30000")))
-    except (ValueError, TypeError):
-        return 30000
+    """The approved market-cap contract has a 700억 floor and no upper cap."""
+    return None
 
 
 def _finite_number(v):
@@ -92,7 +89,7 @@ def _entry_policy(row):
     """One entry-risk contract for both stored decisions and live presentation."""
     cap=_finite_number(row.get("market_cap_100m"));location,rr,risk=_entry_location(row)
     row["live_rr"]=rr;row["live_risk_pct"]=risk*100 if risk is not None else None
-    checks={"CAP_MAX": None if cap is None else 700<=cap<=_cap_ceiling(),
+    checks={"CAP_700": None if cap is None else cap>=700,
             "LIVE_LOCATION_2R_MAX6":location,"NO_CHASE":_chase_ok(row)}
     if row.get("lane")=="RE_EXPLOSION_25":
         age=_finite_number(row.get("spike_age")); spike=_finite_number(row.get("spike_high_pct"))
@@ -209,9 +206,10 @@ def _reclassify_after_verified_reference(row):
 def _reclassify_gates(row):
     """Recompute classification from the complete, explicitly recorded gate set."""
     g=row.get("gates") or {}
+    if isinstance(g,dict):g.pop("CAP_MAX",None)
     fail=[k for k,v in g.items() if v=="FAIL"]
     pending=[k for k,v in g.items() if v=="PENDING"]
-    hard={"MARKET_STATE","NEWS","NO_CHASE","SECURITY_COMMON","CAP_700","CAP_MAX","RR_GE_2","LIVE_LOCATION_2R_MAX6","RE25_EVENT_VALID"}
+    hard={"MARKET_STATE","NEWS","NO_CHASE","SECURITY_COMMON","CAP_700","RR_GE_2","LIVE_LOCATION_2R_MAX6","RE25_EVENT_VALID"}
     if hard.intersection(fail):cl="REJECT"
     elif not fail and not pending:cl="PRIME"
     elif row.get("upstream_state")=="PRE_EXPLOSION_ARMED" and all(g.get(k)=="PASS" for k in ("DATA_FRESH","SIGNAL_FRESH","SESSION")) and not pending and fail==["ENTRY_CONFIRM"]:cl="PRE_EXPLOSION_ARMED"
@@ -486,9 +484,9 @@ def _candidate_pool(row,current,e,refresh_seconds=600,*,require_quote=True):
         pct=_finite_number(row.get('spike_high_pct'))
         if event_status=='CURRENT_EVENT' or row.get('re25_event_only') is True or row.get('fast_new_spike') is True or (pct is not None and pct<25):
             return 'MONITOR','EVENT_ONLY',False,age
-        if event_status!='IN_WINDOW' or pct is None:return 'MONITOR','EVENT_PROOF_PENDING',False,age
+    if event_status!='IN_WINDOW' or pct is None:return 'MONITOR','EVENT_PROOF_PENDING',False,age
     cap=_finite_number(row.get('market_cap_100m'))
-    if _explicit_exclusion(row.get('name')) or row.get('common_stock_confirmed') is False or (cap is not None and not 700<=cap<=_cap_ceiling()):
+    if _explicit_exclusion(row.get('name')) or row.get('common_stock_confirmed') is False or (cap is not None and cap<700):
         return 'MONITOR','EXCLUDED_SECURITY',False,age
     if row.get('news_gate') in getattr(e,'NEWS_BLOCK',set()) or row.get('market_state') in getattr(e,'VETO',set()) or row.get('overhang_veto') is True:
         return 'MONITOR','EXPLICIT_RISK_VETO',False,age
@@ -1780,9 +1778,9 @@ def _install_hvtb(e):
             match,identity=e._V11_SCOPE_ENTRY(ops,"KRX",c,current)
             r["common_stock_confirmed"]=_merge_identity(r.get("common_stock_confirmed"),identity)
             r["authority_symbol_membership_verified"]=match
-            if cap is None or not 700 <= cap <= _cap_ceiling() or r.get("common_stock_confirmed") is False:
+            if cap is None or cap < 700 or r.get("common_stock_confirmed") is False:
                 diagnostics["CAP_OR_EXCLUDED_SECURITY"]+=1
-                if match is True and (r.get("common_stock_confirmed") is False or (cap is not None and not 700<=cap<=_cap_ceiling())):
+                if match is True and (r.get("common_stock_confirmed") is False or (cap is not None and cap<700)):
                     excluded_proven.add(c)
                 continue
             if r.get("common_stock_confirmed") is None:diagnostics["SECURITY_UNVERIFIED"]+=1
@@ -2204,7 +2202,7 @@ def _project_pool_row(row,payload,now,e,refresh_seconds=600):
     rr=(t-p)/(p-st) if valid else None
     row["live_rr"]=rr
     cap=_finite_number(row.get("market_cap_100m"))
-    excluded=_explicit_exclusion(row.get("name")) or row.get("common_stock_confirmed") is False or (cap is not None and not 700<=cap<=_cap_ceiling())
+    excluded=_explicit_exclusion(row.get("name")) or row.get("common_stock_confirmed") is False or (cap is not None and cap<700)
     chase=_chase_ok(row)
     if excluded:row["live_board_state"]="EXCLUDED_SECURITY"
     elif row.get("lane")=="RE_EXPLOSION_25" and (_entry_policy(row).get("RE25_EVENT_VALID") is False):row["live_board_state"]="EVENT_ONLY"
@@ -2217,7 +2215,7 @@ def _project_pool_row(row,payload,now,e,refresh_seconds=600):
     if row.get("classification")=="PRIME" or row.get("decision")=="PRIME":
         gates=row.get("gates") or {}
         fresh_trade=((row.get("timestamp_quality")=="EXCHANGE_TIMESTAMP" and e.fresh(row.get("price_asof"),now) and row.get("quote_quality") not in ("STALE","EXPIRED","REST_STALE")) or _corroborated_rest(row,now,e.fresh))
-        safe=(row.get("live_board_state")!="EVENT_ONLY" and all(v is True for v in _entry_policy(row).values()) and not excluded and chase is True and cap is not None and 700<=cap<=_cap_ceiling() and row.get("common_stock_confirmed") is True and (row.get("market")!="KRX" or row.get("authority_symbol_membership_verified") is True) and row.get("candidate_lifecycle") not in ("DATA_HOLD","OBSERVED_UNVERIFIED") and row.get("candidate_stale") is not True and fresh_trade and e.fresh(row.get("signal_asof"),now,600) and e.session_open_for_market(row.get("market"),now,row.get("session_open")) and (row.get("lane")!="NXT_POST_ACCEL_LANE" or (row.get("market")=="NXT" and ((1000 if now.date().isoformat()==e.SPECIAL_SESSION_DATE else 940)<=now.hour*60+now.minute<1200))) and bool(gates) and all(v=="PASS" for v in gates.values()) and rr is not None and rr>=2 and (p-st)/p<=.06 and row.get("target_source") not in (None,"","PENDING","UNAVAILABLE") and row.get("stop_source") not in (None,"","PENDING","UNAVAILABLE"))
+        safe=(row.get("live_board_state")!="EVENT_ONLY" and all(v is True for v in _entry_policy(row).values()) and not excluded and chase is True and cap is not None and cap>=700 and row.get("common_stock_confirmed") is True and (row.get("market")!="KRX" or row.get("authority_symbol_membership_verified") is True) and row.get("candidate_lifecycle") not in ("DATA_HOLD","OBSERVED_UNVERIFIED") and row.get("candidate_stale") is not True and fresh_trade and e.fresh(row.get("signal_asof"),now,600) and e.session_open_for_market(row.get("market"),now,row.get("session_open")) and (row.get("lane")!="NXT_POST_ACCEL_LANE" or (row.get("market")=="NXT" and ((1000 if now.date().isoformat()==e.SPECIAL_SESSION_DATE else 940)<=now.hour*60+now.minute<1200))) and bool(gates) and all(v=="PASS" for v in gates.values()) and rr is not None and rr>=2 and (p-st)/p<=.06 and row.get("target_source") not in (None,"","PENDING","UNAVAILABLE") and row.get("stop_source") not in (None,"","PENDING","UNAVAILABLE"))
         if not safe:
             row.update(classification="WATCH",decision="PENDING",entry_phase="진입 전 · 현재 상태 재검증",live_board_state="EXCLUDED_SECURITY" if excluded else "EVENT_ONLY" if row.get("live_board_state")=="EVENT_ONLY" else "NO_CHASE" if chase is False else "DATA_HOLD")
             if row.get("lane")=="HVTB_V1_6":row.update(hvtb_action_state="ACTION_WAIT",hvtb_action_reason="LIVE_COMMON_GATE_RECONFIRM")
@@ -2244,7 +2242,7 @@ def _research_reason(row,now,e,refresh_seconds=600):
     seen=e.dt(at)
     if not seen or seen.date()!=now.date() or not e.fresh(at,now,max(600,2*int(refresh_seconds)+180)):return None
     cap=_finite_number(row.get('market_cap_100m'))
-    if cap is None or not 700<=cap<=_cap_ceiling() or row.get('common_stock_confirmed') is False or _explicit_exclusion(row.get('name')):return None
+    if cap is None or cap<700 or row.get('common_stock_confirmed') is False or _explicit_exclusion(row.get('name')):return None
     if _chase_ok(row) is not True or row.get('news_gate') in getattr(e,'NEWS_BLOCK',set()) or row.get('market_state') in getattr(e,'VETO',set()) or row.get('overhang_veto') is True:return None
     if not e.fresh(row.get('price_asof'),now) or row.get('quote_quality') in ('STALE','EXPIRED','REST_STALE'):return None
     market=row.get('market');lane=row.get('lane')
@@ -2306,7 +2304,7 @@ def _install_operations_audit(e):
         payload["repair_errors"]=getattr(e,"OPERATIONS_REPAIR_ERRORS",{}).copy()
         payload["provider_diagnostics"]=getattr(self,"_v11_provider_diagnostics",{}).copy()
         payload["identity_master_diagnostics"]=getattr(self,"_ops_identity_master_diagnostics",{}).copy()
-        payload["policy"]={"cap_min_100m":700,"cap_max_100m":_cap_ceiling(),"min_live_rr":2,"max_live_risk_pct":6,"krx_no_chase_above_pct":5,"nxt_post_no_chase_at_pct":10,"broker_identity_required_for_entry":True,"daily_proxy_is_not_investor_flow":True,"candidate_pool":"CURRENT_CONFIRMED_SELECTION_ONLY","selection_ttl_seconds":max(600,2*max(300,int(getattr(self,"candidate_refresh_seconds",600)))+180),"quote_does_not_renew_selection":True,"monitor_view":"view=monitor"}
+        payload["policy"]={"cap_min_100m":700,"cap_max_100m":None,"min_live_rr":2,"max_live_risk_pct":6,"krx_no_chase_above_pct":5,"nxt_post_no_chase_at_pct":10,"broker_identity_required_for_entry":True,"daily_proxy_is_not_investor_flow":True,"candidate_pool":"CURRENT_CONFIRMED_SELECTION_ONLY","selection_ttl_seconds":max(600,2*max(300,int(getattr(self,"candidate_refresh_seconds",600)))+180),"quote_does_not_renew_selection":True,"monitor_view":"view=monitor"}
         def label_scan(scan):
             if not isinstance(scan,dict):return scan
             scan=dict(scan)
@@ -2393,7 +2391,7 @@ def _install_operations_audit(e):
 
 
 
-def _independent_daily_discovery(rows, histories, required, cap_max=30000, *, proof=None):
+def _independent_daily_discovery(rows, histories, required, *, proof=None):
     """Cross-sectional completed-day RS and sector rotation proxies. No actual flow claim."""
     from statistics import median
     from math import isfinite
@@ -2405,7 +2403,7 @@ def _independent_daily_discovery(rows, histories, required, cap_max=30000, *, pr
     if not required or len(required)!=21 or len(set(required))!=21 or list(required)!=sorted(required):return [],[],0
     for raw in rows:
         r=_hvtb_authority_adapter(raw); c=str(r.get('code') or ''); cap=num(r.get('market_cap_100m'))
-        if not c or c in seen or not cap or not 700<=cap<=cap_max or r.get('common_stock_confirmed') is False:continue
+        if not c or c in seen or not cap or cap<700 or r.get('common_stock_confirmed') is False:continue
         idx={b.get('date'):b for b in histories.get(c,[]) if isinstance(b,dict)}
         if not all(d in idx for d in required):continue
         b=[idx[d] for d in required]; cl=[num(z.get('close')) for z in b]; v=[num(z.get('volume')) for z in b]
@@ -2491,7 +2489,7 @@ def _install_independent_daily(e):
                 if not e.fresh(r.get('price_asof'),t) or r.get('quality') in ('EXPIRED','REST_STALE','STALE'):
                     r['change_pct']=None;r['change_rate']=None
                 normalized.append(r)
-            rs,rot,n=_independent_daily_discovery(normalized,histories,required,cap_max=_cap_ceiling(),proof=proof)
+            rs,rot,n=_independent_daily_discovery(normalized,histories,required,proof=proof)
             proven={e.code(r) for r in normalized if e.code(r) in proof and r.get('change_pct') is not None and r.get('common_stock_confirmed') is True and e._V11_SCOPE_ENTRY(self,'KRX',e.code(r),t)[0] is True}
             # Rotation has stricter evidence than RS: cannot expire a prior rotation
             # candidate when the sector or monetary turnover input is missing.
