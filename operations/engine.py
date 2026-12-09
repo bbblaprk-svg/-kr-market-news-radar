@@ -1288,6 +1288,7 @@ class Operations:
             market_meta={}
             for market in ('KRX','NXT'):
                 rows,manifest,complete,path,errors=self.source(market);qmap={code(r):r for r in rows}
+                flow_context=self.local('flow_context',market,current)
                 manifest_trade_date=closed_trade_date_from_manifest(manifest,market)
                 expected_daily=expected_closed_daily_date(manifest,current,market)
                 # Last 5 sessions come from versioned XKRX calendar, never the last
@@ -1405,6 +1406,9 @@ class Operations:
                             s.setdefault('news_gate','CLEAR')
                             s.setdefault('news_source','NEWS_IMPACT_SIDECAR_NO_BLOCKING_EVENT')
                         out=self.base(r,market,s,signal_at,alpha,velocities.get(c,{}),b,current,reference_daily=krx_reference_day)
+                        out['market_flow_context_status']=flow_context.get('status','PENDING')
+                        out['market_flow_context_asof']=flow_context.get('kis_last_cycle_at')
+                        out['market_flow_context_scope']='MARKET_REFERENCE_ONLY'
                         out.update(lane=lane,selection_path=[lane,str(s.get('signal_track') or upstate or 'PENDING')],upstream_state=upstate,lane_confirmed=confirmed)
                         out['history_expected_asof']=expected_daily
                         out['authority_universe_consistent']=authority_scope_ok if market=='KRX' else None
@@ -1500,6 +1504,7 @@ class Operations:
                     meta.update(history_recent5_status='NOT_APPLICABLE',recent5_dates=[],
                                 nxt_session_evidence_status=nxt.get('status','PENDING'),
                                 nxt_session_rows=len(nxtrows),nxt_session_coverage_complete=nxt_minute_coverage)
+                meta['flow_context']=flow_context
                 market_meta[market]=meta
                 with self.store.connect() as con:con.execute('INSERT INTO cycles(at,market,status,payload) VALUES(?,?,?,?)',(stamp(current),market,meta['status'],json.dumps(clean(meta),ensure_ascii=False)))
             try:
