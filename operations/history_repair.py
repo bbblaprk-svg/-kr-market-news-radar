@@ -10,7 +10,7 @@ import os
 import threading
 import time
 from datetime import date, datetime, timedelta
-from .trading_calendar import recent_sessions, is_snapshot_session
+from .trading_calendar import recent_sessions, is_snapshot_session, last_closed_session
 from .universe_audit import classify_window
 from .daily_history_evidence import exact_window_counts, exact_window_dates
 from pathlib import Path
@@ -196,6 +196,12 @@ class KRXHistoryRepair:
             self._set(status='PENDING',reason='BUSY_STATE_UNAVAILABLE',asof=stamp(current));return self.snapshot()
         rows,manifest,complete,source,errors=self.operations.source('KRX')
         expected_s=expected_closed_daily_date(manifest,current,'KRX')
+        manifest_confirmed=bool(expected_s)
+        # Collect real LS OHLCV against the independently closed exchange day,
+        # even when KIS latest is still an intraday round. Never mark READY
+        # or promote engine entries until the closed manifest is verified.
+        if not expected_s and complete and self.early_eod(current):
+            expected_s=last_closed_session(current)
         if not complete or not expected_s:
             self._set(status='PENDING',reason='KIS_UNIVERSE_OR_COMPLETED_DAY_UNVERIFIED',
                       input_complete=False,source=source,source_errors=errors,
@@ -264,7 +270,7 @@ class KRXHistoryRepair:
         # Preserve 500 existing symbols' priority, then market-cap >=700억원, then rest.
         missing.sort(key=lambda z:(0 if z[2] else 1,0 if (number(z[1].get('market_cap_100m')) or 0)>=700 else 1,z[0]))
         audit=getattr(self.operations,'authority_audit',{}).get('KRX',{})
-        alignment_ok=audit.get('membership_matched') is True
+        alignment_ok=audit.get('membership_matched') is True and manifest_confirmed
         # Keep the public status/reason contract for the six-session repair.
         # Depth-only calls need a real provider+writer and an aligned roster;
         # legacy bootstrap adapters can repair recent days, not full history.
@@ -279,7 +285,9 @@ class KRXHistoryRepair:
                   unverified_missing=len(missing),universe_audit=audit,
                   depth_lt_200=depth_lt_200,recent5_expected=required,input_complete=True,source=source,source_errors=errors,
                   recent6_status=('COMPLETE_WITH_VERIFIED_EXCLUSIONS' if exempt else 'COMPLETE') if done else 'PENDING',
-                  inventory_asof=stamp(current),depth220_ready=depth_ready,depth220_pending=depth_pending,
+                  inventory_asof=stamp(current),closed_manifest_confirmed=manifest_confirmed,
+                  collection_date_source='KIS_CLOSED_MANIFEST' if manifest_confirmed else 'XKRX_CALENDAR_COLLECTION_ONLY',
+                  depth220_ready=depth_ready,depth220_pending=depth_pending,
                   depth220_status=('COMPLETE_WITH_VERIFIED_EXCLUSIONS' if depth_exempt else 'COMPLETE') if depth_pending==0 and alignment_ok else 'PENDING',
                   depth220_structural_exempt=len(depth_exempt) if depth_counts is not None else None,
                   depth220_repair_targets=len(depth_targets),depth220_expected_sessions=220,
