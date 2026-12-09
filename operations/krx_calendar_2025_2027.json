@@ -4,7 +4,7 @@
  "generated_at": "2026-11-15",
  "valid_from": "2025-01-01",
  "valid_until": "2027-11-15",
- "note": "Bundled calendar snapshot; new exchange closure schedules require regeneration",
+ "note": "Bundled XKRX session snapshot corrected with the cited official exchange closures. Reconcile exchange notices whenever the snapshot is regenerated.",
  "sessions": [
   "2025-01-02",
   "2025-01-03",
@@ -349,7 +349,6 @@
   "2026-05-29",
   "2026-06-01",
   "2026-06-02",
-  "2026-06-03",
   "2026-06-04",
   "2026-06-05",
   "2026-06-08",
@@ -381,7 +380,6 @@
   "2026-07-14",
   "2026-07-15",
   "2026-07-16",
-  "2026-07-17",
   "2026-07-20",
   "2026-07-21",
   "2026-07-22",
@@ -709,5 +707,17 @@
   "2027-11-11",
   "2027-11-12",
   "2027-11-15"
+ ],
+ "official_closure_overrides": [
+  {
+   "date": "2026-06-03",
+   "reason": "LOCAL_ELECTION_DAY",
+   "notice_url": "https://kind.krx.co.kr/external/2026/05/20/000110/20260520000197/32154.htm"
+  },
+  {
+   "date": "2026-07-17",
+   "reason": "CONSTITUTION_DAY",
+   "notice_url": "https://kind.krx.co.kr/external/2026/05/20/000110/20260520000197/32154.htm"
+  }
  ]
 }
