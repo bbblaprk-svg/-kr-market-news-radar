@@ -299,16 +299,19 @@ class KRXHistoryRepair:
             self._set(depth220_repair_status='PENDING',depth220_repair_reason='LS_DEPTH_RETRY_COOLDOWN')
         if missing and not recent_eligible:
             self._set(status='PENDING',reason='LS_SYMBOL_RETRY_COOLDOWN',asof=stamp(current))
-            return self.snapshot()
-        eligible=recent_eligible+depth_eligible
+            # Recent-data cooldown is not an LS-wide failure. Continue with
+            # eligible depth work without masking the recent coverage blocker.
+            if not depth_eligible:
+                return self.snapshot()
         try: n = int(max_calls if max_calls is not None else os.getenv('KRX_DAILY_REPAIR_BATCH','30'))
         except (ValueError,TypeError):n=30
         n=max(0,min(n,30))
+        eligible=self.plan_batch(recent_eligible,depth_eligible,n)
         try: pace = float(pacing) if pacing is not None else max(3.0,float(os.getenv('KRX_DAILY_REPAIR_PACING_SECONDS','4.0')))
         except (ValueError,TypeError):pace=4.0
         pace=max(0.0,pace)
         consecutive=0
-        for symbol,row,last in eligible[:n]:
+        for symbol,row,last in eligible:
             guard_now=current if explicit_current else self.clock()
             if self.stop.is_set() or not self.allowed(guard_now):break
             try:
@@ -383,6 +386,33 @@ class KRXHistoryRepair:
         # treating a request completed timestamp as proof of EOD coverage.
         return self.snapshot()
 
+    @staticmethod
+    def plan_batch(recent, depth, limit):
+        # Keep recent-first without letting an endless recent queue starve
+        # independently eligible depth work. Same total broker call budget.
+        if limit < 2 or not recent or not depth:
+            return (recent+depth)[:limit]
+        reserved = min(max(1, limit//5), len(depth))
+        front = recent[:limit-reserved]
+        return front+depth[:limit-len(front)]
+
+    @staticmethod
+    def retry_wait(result):
+        if (result.get('reason') in ('LS_BROKER_CIRCUIT_OPEN',
+                                    'LS_HISTORY_ADAPTER_UNAVAILABLE',
+                                    'KIS_UNIVERSE_OR_COMPLETED_DAY_UNVERIFIED') or
+            result.get('depth220_repair_reason') == 'LS_BROKER_CIRCUIT_OPEN'):
+            return 900
+        if result.get('status') == 'PAUSED':
+            return 600
+        if (result.get('status')=='REPAIRING' or
+            (result.get('depth220_repair_status')=='REPAIRING' and
+             (result.get('depth220_batch_attempted') or 0)>0)):
+            return 45
+        if result.get('reason') == 'LS_SYMBOL_RETRY_COOLDOWN':
+            return 900
+        return 600
+
     def start(self):
         if self.thread and self.thread.is_alive():return
         def loop():
@@ -390,10 +420,7 @@ class KRXHistoryRepair:
             while not self.stop.is_set():
                 try:
                     result=self.batch()
-                    wait=900 if result['reason'] in (
-                        'LS_BROKER_CIRCUIT_OPEN','LS_HISTORY_ADAPTER_UNAVAILABLE',
-                        'KIS_UNIVERSE_OR_COMPLETED_DAY_UNVERIFIED','LS_SYMBOL_RETRY_COOLDOWN'
-                    ) else 45 if result['status']=='REPAIRING' else 600
+                    wait=self.retry_wait(result)
                 except Exception as exc:
                     self._set(status='PENDING',reason='UNEXPECTED_REPAIR_EXCEPTION',last_error=type(exc).__name__,asof=stamp())
                     wait=900

@@ -370,42 +370,45 @@ class TopdownRuntime:
     # ------------------------------------------------------------------
     # Daily prefilter
     # ------------------------------------------------------------------
-    def _closed_daily(
-        self, hist, symbol: str, current
-    ) -> Optional[pd.DataFrame]:
-        bars = hist.get(symbol, [])
+    def _closed_daily(self, hist, symbol: str, current) -> Optional[pd.DataFrame]:
         expected = e.last_closed_session(current)
-
-        if not bars or not expected:
-            return None
-
-        bars = [z for z in bars if z.get("date") and z["date"] <= expected]
-        if len(bars) < 220 or bars[-1].get("date") != expected:
-            return None
-
         required_days = e.recent_sessions(expected, 220)
-        if not required_days or len(required_days) != 220:
-            return None
+        frame, _, _ = self._closed_daily_evidence(hist, symbol, expected, required_days)
+        return frame
+
+    def _closed_daily_evidence(self, hist, symbol, expected, required_days):
+        # Report the first proven blocker for every symbol. Do not lower gates.
+        if not expected or not required_days or len(required_days) != 220:
+            return None, "CALENDAR_WINDOW_UNVERIFIED", []
+        bars = hist.get(symbol, [])
+        if not bars:
+            return None, "NO_VALID_BARS_IN_READER", list(required_days)
+        bars = [z for z in bars if z.get("date") and z["date"] <= expected]
+        seen = {z["date"] for z in bars}
+        missing = [d for d in required_days if d not in seen]
+        if expected not in seen:
+            return None, "EXPECTED_CLOSE_MISSING", missing
+        if bars[-1]["date"] != expected:
+            return None, "BARS_OUT_OF_ORDER_AT_CLOSE", missing
+        if len(bars) < 220:
+            return None, "FEWER_THAN_220_BARS_IN_READER", missing
         x = pd.DataFrame(bars[-260:]).copy()
-        required = {"open", "high", "low", "close", "volume"}
-        if not required.issubset(x.columns):
-            return None
-
-        for k in ("open", "high", "low", "close", "volume"):
-            x[k] = pd.to_numeric(x[k], errors="coerce")
-
-        x = x.dropna(
-            subset=["open", "high", "low", "close", "volume"]
-        ).reset_index(drop=True)
-        # Recheck the exact window after numeric/structural validation, not before.
-        import numpy as np
         cols = ["open", "high", "low", "close", "volume"]
+        if not set(cols).issubset(x.columns):
+            return None, "OHLCV_COLUMNS_MISSING", missing
+        for k in cols:
+            x[k] = pd.to_numeric(x[k], errors="coerce")
+        x = x.dropna(subset=cols).reset_index(drop=True)
         x = x[np.isfinite(x[cols]).all(axis=1)]
         x = x[(x.open > 0) & (x.high > 0) & (x.low > 0) & (x.close > 0) & (x.volume >= 0)
-              & (x.low <= x.open) & (x.low <= x.close) & (x.high >= x.open) & (x.high >= x.close)]
-        x = x.drop_duplicates(subset=["date"], keep=False)
-        x = x.sort_values("date").reset_index(drop=True)
-        return x if len(x) >= 220 and list(x["date"].tail(220)) == list(required_days) else None
+              & (x.low <= x.open) & (x.low <= x.close) & (x.high >= x.open) & (x.high >= x.close)
+              & (x.low <= x.high)]
+        x = x.drop_duplicates(subset=["date"], keep=False).sort_values("date").reset_index(drop=True)
+        clean_days = set(x["date"])
+        missing = [d for d in required_days if d not in clean_days]
+        if len(x) < 220 or list(x["date"].tail(220)) != list(required_days):
+            return None, "EXACT_WINDOW_INVALID_OR_INCOMPLETE", missing
+        return x, "VERIFIED", []
 
     def _daily_prefilter(
         self,
@@ -420,6 +423,17 @@ class TopdownRuntime:
         pending_codes = set()
         rejected_step1 = 0
         no_chase = 0
+        reason_counts = {}
+        reason_samples = {}
+        expected = e.last_closed_session(current)
+        required_days = e.recent_sessions(expected, 220)
+
+        def record_gap(code, reason, missing):
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+            samples = reason_samples.setdefault(reason, [])
+            if len(samples) < 3:
+                samples.append({"code": code, "missing_session_count": len(missing),
+                                "latest_missing_sessions": missing[-6:]})
 
         key_col = "code" if "code" in light.columns else "symbol"
 
@@ -430,8 +444,9 @@ class TopdownRuntime:
                             daily_history_pending=pending_history, daily_history_ready=i-1-pending_history,
                             daily_pass=len(ready), daily_step1_rejected=rejected_step1, daily_no_chase=no_chase)
             c = _code(r.get(key_col))
-            d = self._closed_daily(hist, c, current)
+            d, reason, missing = self._closed_daily_evidence(hist, c, expected, required_days)
             if d is None:
+                record_gap(c, reason, missing)
                 pending_history += 1
                 pending_codes.add(c)
                 continue
@@ -474,6 +489,7 @@ class TopdownRuntime:
             ma20 = _n(last.ma20)
             atrd = _n(last.atr14)
             if not ma20 or not atrd or atrd <= 0:
+                record_gap(c, "DAILY_INDICATOR_UNAVAILABLE", [])
                 pending_history += 1
                 pending_codes.add(c)
                 continue
@@ -520,6 +536,9 @@ class TopdownRuntime:
         return ready, {
             "daily_history_ready_count": len(light) - pending_history,
             "daily_history_pending_count": pending_history,
+            "daily_history_expected_close": expected,
+            "daily_history_pending_reasons": reason_counts,
+            "daily_history_pending_examples": reason_samples,
             "daily_step1_reject_count": rejected_step1,
             "daily_no_chase_count": no_chase,
             "daily_step1_pass_count": len(ready),

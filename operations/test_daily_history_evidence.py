@@ -105,23 +105,36 @@ class WorkerSourceTests(unittest.TestCase):
 
 class TopdownWindowTests(unittest.TestCase):
     def test_exact_window_after_numeric_validation(self):
-        import ast
-        from pathlib import Path
-        from datetime import date,timedelta
-        from typing import Optional
-        import pandas as pd
-        days=[(date(2026,1,1)+timedelta(days=i)).isoformat() for i in range(221)]
-        tree=ast.parse((Path(__file__).parent/'topdown_fullscan_adapter_v1.py').read_text())
-        fn=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='_closed_daily')
-        env=dict(pd=pd,Optional=Optional,e=SimpleNamespace(last_closed_session=lambda c:days[-1],recent_sessions=lambda day,n:days[-n:]))
-        exec(compile(ast.Module(body=[fn],type_ignores=[]),'<topdown-window>','exec'),env)
-        run=env['_closed_daily']; bars=[dict(date=d,open=10,high=12,low=9,close=11,volume=100) for d in days]
+        from datetime import datetime
+        from .topdown_fullscan_adapter_v1 import TopdownRuntime
+        from .trading_calendar import recent_sessions
+        self.engine = TopdownRuntime.__new__(TopdownRuntime)
+        current = datetime(2026,12,9,17)
+        days = recent_sessions("2026-12-09",221)
+        def run(_,hist,c,unused):
+            return self.engine._closed_daily(hist,c,current)
+        bars=[dict(date=d,open=10,high=12,low=9,close=11,volume=100) for d in days]
         self.assertEqual(len(run(None,{'A':bars},'A',None)),221)
         for bad in (float('inf'),float('nan'),0,-1):
             copy=[dict(x) for x in bars];copy[12]['close']=bad
             self.assertIsNone(run(None,{'A':copy},'A',None))
         copy=bars[:12]+bars[13:]+[dict(bars[-1])]
         self.assertIsNone(run(None,{'A':copy},'A',None))
+
+    def test_exposes_reason_for_latest_missing_and_older_gap(self):
+        from . import topdown_fullscan_adapter_v1 as a
+        from .trading_calendar import recent_sessions
+        cls = a.TopdownRuntime
+        worker = cls.__new__(cls)
+        days = recent_sessions("2026-12-09",221)
+        bars = [dict(date=d,open=10,high=12,low=9,close=11,volume=100) for d in days]
+        audit = lambda x: worker._closed_daily_evidence({"A":x}, "A", days[-1], days[1:])
+        self.assertEqual(audit(bars[:-1])[1:], ("EXPECTED_CLOSE_MISSING", [days[-1]]))
+        self.assertEqual(audit(bars[-70:])[1], "FEWER_THAN_220_BARS_IN_READER")
+        self.assertEqual(audit(bars[:15]+bars[16:])[1:],
+                         ("EXACT_WINDOW_INVALID_OR_INCOMPLETE", [days[15]]))
+        self.assertEqual(audit(bars)[1:], ("VERIFIED", []))
+
 
 
 class RecentDepthContractTests(unittest.TestCase):
@@ -219,3 +232,45 @@ class RecentDepthContractTests(unittest.TestCase):
         self.assertEqual(z['depth220_status'],'PENDING')
         self.assertEqual(z['depth220_repair_reason'],'DEPTH_INVENTORY_UNVERIFIED')
         self.assertEqual(r.batch(self.cur,max_calls=1,pacing=0)['status'],'READY')
+
+
+    def test_recent_cooldown_does_not_stop_independent_depth(self):
+        import pandas as pd
+        from datetime import date
+        r,w,insert=self.fixture(self.days[:-1],native=True)
+        insert('0120G0',[self.days[-1]])
+        r.failed_until['000001']=self.env['time'].monotonic()+60
+        def fetch(symbol,*unused):
+            w.calls.append(symbol)
+            return pd.DataFrame([dict(timestamp=d,open=100,high=101,low=99,close=100,volume=100) for d in self.full])
+        def upsert(provider,venue,symbol,frame):
+            w.store.conn.execute("DELETE FROM bars WHERE provider=? AND venue=? AND symbol=?",(provider,venue,symbol))
+            insert(symbol,frame.timestamp)
+        w.ls.get_daily_bars=fetch
+        w.store.upsert=upsert
+        z=r.batch(self.cur,max_calls=2,pacing=0)
+        self.assertEqual(w.calls,['0120G0'])
+        self.assertEqual((z['ready'],z['stale'],z['depth220_ready']),(1,1,1))
+        self.assertEqual(z['reason'],'LS_SYMBOL_RETRY_COOLDOWN')
+        self.assertEqual(z['depth220_batch_attempted'],1)
+        self.assertEqual(z['batch_depth_recovered'],1)
+        # The next batch reads the same persisted 220 days without refetching.
+        self.assertEqual(r.batch(self.cur,max_calls=2,pacing=0)['depth220_ready'],1)
+        self.assertEqual(w.calls,['0120G0'])
+
+    def test_depth_work_has_active_cadence_but_broker_circuit_wins(self):
+        wait=self.R.retry_wait
+        state=dict(status='READY',depth220_repair_status='REPAIRING',depth220_batch_attempted=1)
+        self.assertEqual(wait(state),45)
+        self.assertEqual(wait(dict(state,depth220_repair_reason='LS_BROKER_CIRCUIT_OPEN')),900)
+        self.assertEqual(wait(dict(state,status='PAUSED')),600)
+
+    def test_busy_recent_queue_reserves_depth_within_same_call_budget(self):
+        recent = list(range(100))
+        depth = list(range(100,110))
+        plan = self.R.plan_batch(recent,depth,30)
+        self.assertEqual(len(plan),30)
+        self.assertEqual(plan[:24],recent[:24])
+        self.assertEqual(plan[24:],depth[:6])
+        self.assertEqual(self.R.plan_batch(recent,depth,1),recent[:1])
+        self.assertEqual(self.R.plan_batch(recent,depth[:1],30),recent[:29]+depth[:1])
