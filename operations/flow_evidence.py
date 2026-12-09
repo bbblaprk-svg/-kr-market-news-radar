@@ -119,6 +119,26 @@ def install_flow_readout(ops,app):
     from .engine import now,clean
     old=ops.api
     cache=FlowCache(ops)
+    def market_context(market,current):
+        # Reuse the API cache: no new broker TR, no venue switching.
+        data,error=cache.get()
+        kis=project_kis_flow(data,market,current)
+        ls=read_program(app.get("LS_PROGRAM_LEDGER"),market,current)
+        return {
+            "status": "REFERENCE_ONLY" if not error and kis.get("status")=="REFERENCE_ONLY" else "PENDING",
+            "market": market, "asof": stamp(current),
+            "kis_last_cycle_at": kis.get("last_cycle_at"),
+            "kis_market_rows": kis.get("market_rows",[]),
+            "kis_rank_asof": kis.get("stock_flow_rank_asof"),
+            "kis_fetch_error": error,
+            "ls_program_status": ls.get("program_status"),
+            "ls_program_asof": ls.get("asof"),
+            "ls_program_rows": ls.get("program_rows",[]),
+            "personal_status": kis.get("personal_status"),
+            "entry_eligible": False,
+            "policy": "MARKET_REFERENCE_ONLY_NO_STOCK_FLOW_INFERENCE_NO_BUY_PROMOTION"
+        }
+    ops.providers["flow_context"]=market_context
     def api(path):
         u=urlparse(path)
         if u.path!="/api/operations/flow-evidence":return old(path)
