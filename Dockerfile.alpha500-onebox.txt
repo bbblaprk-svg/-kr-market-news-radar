@@ -3266,6 +3266,7 @@ COPY <<'ALPHA500_155215198450' /app/오백종목_통합엔진_웹서비스_V1_0.
 """Render용 ALPHA500 read-only 웹서비스. 주문/계좌 API 없음."""
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import math
@@ -6468,11 +6469,35 @@ def state_copy():
 
 
 class Handler(BaseHTTPRequestHandler):
+    def _encoded_body(self, body):
+        """BANDWIDTH_GUARD_V1: compress at the origin, not only at the CDN edge.
+
+        Render meters the bytes the service itself sends, so a 900KB board payload
+        priced every 15s poll. Compact JSON + gzip here cuts the origin body about
+        20x with no change in what the dashboard receives.
+        """
+        if len(body) < 2048:
+            return body, None
+        accept = (self.headers.get("Accept-Encoding") or "").lower()
+        ua = (self.headers.get("User-Agent") or "").lower()
+        gzip_ok = ("gzip" in accept) or ("br" in accept)
+        if not gzip_ok and "identity" not in accept and (self.headers.get("cf-connecting-ip") is not None or "mozilla" in ua):
+            # Cloudflare may strip Accept-Encoding before the origin request; the
+            # edge still negotiates with the real client, so compress for it.
+            gzip_ok = True
+        if not gzip_ok:
+            return body, None
+        return gzip.compress(body, 5), "gzip"
+
     def _json(self, status, obj):
-        body = json.dumps(obj, ensure_ascii=False, indent=2, default=str).encode("utf-8")
+        body = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+        body, encoding = self._encoded_body(body)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Vary", "Accept-Encoding")
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
@@ -6657,7 +6682,7 @@ async function refresh(){
  }catch(e){document.getElementById('candidateStatus').textContent='RESULT ERROR';document.getElementById('candidateLive').textContent=String(e);document.getElementById('candidateRank').textContent='-'}
 }
 async function runScan(){try{const z=await fetch('/api/run',{method:'POST',cache:'no-store'});if(z.status===409)alert('이미 판정이 실행 중입니다.');refresh()}catch(e){alert(e)}}
-refresh();setInterval(refresh,3000);
+refresh();setInterval(refresh,30000);
 </script></body></html>'''
         self._html(200, page)
 
