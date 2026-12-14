@@ -29,10 +29,12 @@ import functools
 import logging
 import math
 import os
+import sys
 import threading
 import time
 import weakref
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 LOG = logging.getLogger("ls_token_refresh_r10")
@@ -298,7 +300,25 @@ def _patch_class(cls) -> bool:
     return patched
 
 
+def _ensure_app_path() -> None:
+    """install.py runs with sys.path=/app/operations; the app modules live in /app."""
+    candidates = []
+    env_root = os.getenv("LS_APP_ROOT") or os.getenv("APP_ROOT")
+    if env_root:
+        candidates.append(Path(env_root))
+    candidates.extend([Path(__file__).resolve().parent.parent, Path.cwd(), Path("/app")])
+    for root in candidates:
+        try:
+            if (root / "전체시장_알파하이킨아시_KIS_LS_스캐너_V1_0.py").exists():
+                if str(root) not in sys.path:
+                    sys.path.insert(0, str(root))
+                return
+        except OSError:  # pragma: no cover - defensive
+            continue
+
+
 def _provider_classes():
+    _ensure_app_path()
     classes = []
     try:
         from 전체시장_알파하이킨아시_KIS_LS_스캐너_V1_0 import LSProvider  # type: ignore
