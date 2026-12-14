@@ -12,6 +12,7 @@ try:
     from .runtime_hotfix_v10 import compose_dashboard_file as _compose_dashboard_file, dashboard_composition_selftest as _dashboard_composition_selftest
     from .nxt_lane_repair_r8_3_1 import patch_dashboard_file as _nxt_r8_patch_dashboard, selftest as _nxt_r8_selftest
     from .ls_auth_recovery_r9 import selftest as _ls_auth_recovery_selftest
+    from .ls_token_refresh_r10 import install as _ls_token_refresh_install, selftest as _ls_token_refresh_selftest
 except ImportError:
     from apply_limit_attack_live_v1 import patch_all as _limit_attack_patch_all
     from apply_runtime_resource_guard_r2 import patch_all as _runtime_resource_guard_patch_all
@@ -19,11 +20,13 @@ except ImportError:
     from runtime_hotfix_v10 import compose_dashboard_file as _compose_dashboard_file, dashboard_composition_selftest as _dashboard_composition_selftest
     from nxt_lane_repair_r8_3_1 import patch_dashboard_file as _nxt_r8_patch_dashboard, selftest as _nxt_r8_selftest
     from ls_auth_recovery_r9 import selftest as _ls_auth_recovery_selftest
+    from ls_token_refresh_r10 import install as _ls_token_refresh_install, selftest as _ls_token_refresh_selftest
 
 MARK='OPERATIONS_PROJECTION_V1'
 SYNC_MARK='US_PRE_NXT_SYNC_V1_HOOK'
 NXT_R8_MARK='NXT_LANE_REPAIR_R8_HOOK'
 LS_AUTH_MARK='LS_AUTH_RECOVERY_R9_HOOK'
+LS_TOKEN_MARK='LS_TOKEN_REFRESH_R10_HOOK'
 TOPDOWN_V2_MARK='TOPDOWN_ZERO_BASE_FULLSCAN_V2_HOOK'
 
 
@@ -42,6 +45,24 @@ def _install_ls_auth_hook(source: str) -> str:
     if source.count(anchor) != 1:
         raise RuntimeError('LS_AUTH_RECOVERY_R9 runtime anchor mismatch')
     return source.replace(anchor, hook+anchor, 1)
+
+
+def _install_ls_token_refresh_hook(source: str) -> str:
+    """R10 sits right after R9: reissue+retry first, restart stays last resort."""
+    hook=(
+        '# '+LS_TOKEN_MARK+'\n'
+        'from operations.ls_token_refresh_r10 import install as _ls_token_refresh_install\n'
+        '_ls_token_refresh_install(globals())\n'
+    )
+    if LS_TOKEN_MARK in source:
+        expected='from operations.ls_token_refresh_r10 import install as _ls_token_refresh_install\n'
+        if source.count(expected) != 1:
+            raise RuntimeError('LS_TOKEN_REFRESH_R10 existing hook import mismatch')
+        return source
+    anchor='_ls_auth_recovery_install(globals())\n'
+    if source.count(anchor) != 1:
+        raise RuntimeError('LS_TOKEN_REFRESH_R10 r9 anchor mismatch')
+    return source.replace(anchor, anchor+hook, 1)
 
 
 def _install_nxt_r8_hook(source: str) -> str:
@@ -98,6 +119,7 @@ def _install_topdown_v2_hook(source: str) -> str:
 
 def _install_sync_hook(source: str) -> str:
     source=_install_ls_auth_hook(source)
+    source=_install_ls_token_refresh_hook(source)
     source=_install_nxt_r8_hook(source)
     if SYNC_MARK not in source:
         anchor='OPERATIONS = _operations_attach(globals())\n'
@@ -132,6 +154,9 @@ def patch(path):
         '# '+LS_AUTH_MARK+'\n'
         'from operations.ls_auth_recovery_r9 import install as _ls_auth_recovery_install\n'
         '_ls_auth_recovery_install(globals())\n'
+        '# '+LS_TOKEN_MARK+'\n'
+        'from operations.ls_token_refresh_r10 import install as _ls_token_refresh_install\n'
+        '_ls_token_refresh_install(globals())\n'
         'from operations.runtime_hotfix_v10 import apply as _operations_runtime_hotfix_v10\n'
         '_operations_runtime_hotfix_v10()\n'
         '# '+NXT_R8_MARK+'\n'
@@ -169,6 +194,7 @@ if __name__=='__main__':
     ops_root=Path(__file__).resolve().parent
 
     print("LS_AUTH_RECOVERY_R9_SELFTEST", _ls_auth_recovery_selftest())
+    print("LS_TOKEN_REFRESH_R10_SELFTEST", _ls_token_refresh_selftest())
 
     selftest=_dashboard_composition_selftest()
     print("DASHBOARD_COMPOSITION_R4_SELFTEST", selftest)
@@ -200,3 +226,6 @@ if __name__=='__main__':
     print("LS_FULLMARKET_FEED_V1_HOOK", _inject_ls_fullmarket_main(sys.argv[1]))
     result=unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.loadTestsFromName("operations.test_ls_fullmarket_feed_v1"))
     if not result.wasSuccessful():raise RuntimeError("LS_FULLMARKET_FEED_TEST_FAILED")
+
+    result=unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.loadTestsFromName("operations.test_ls_token_refresh_r10"))
+    if not result.wasSuccessful():raise RuntimeError("LS_TOKEN_REFRESH_R10_TEST_FAILED")
