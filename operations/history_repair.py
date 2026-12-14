@@ -44,6 +44,7 @@ class KRXHistoryRepair:
             'depth220_last_error':None, 'depth220_batch_attempted':0,
             'recent6_status':'PENDING', 'counter_scope':'CURRENT_INVENTORY_AND_BATCH; LEGACY_TOTALS_CUMULATIVE',
             'batch_attempted':0, 'batch_recent_recovered':0, 'batch_depth_recovered':0,
+            'recent_cooldown_skipped':0, 'recent_cooldown_examples':[],
         }
         # Only operational counters are restored. Never restore READY from a prior
         # process without rechecking the KIS manifest and actual SQLite bars.
@@ -297,10 +298,27 @@ class KRXHistoryRepair:
             self._set(depth220_repair_status='REPAIRING',depth220_repair_reason='LS_220_SESSION_DEPTH_REPAIR')
         elif depth_targets:
             self._set(depth220_repair_status='PENDING',depth220_repair_reason='LS_DEPTH_RETRY_COOLDOWN')
+        # A retry cooldown on a couple of stale symbols must not freeze the whole
+        # batch: those symbols are skipped for this pass while the depth-220
+        # repair of the remaining roster keeps running. The state reports the
+        # partial progress instead of an endless PENDING.
+        recent_cooldown=[x[0] for x in missing if x not in recent_eligible]
         if missing and not recent_eligible:
-            self._set(status='PENDING',reason='LS_SYMBOL_RETRY_COOLDOWN',asof=stamp(current))
-            return self.snapshot()
+            extra={}
+            if depth_eligible:
+                extra['depth220_repair_reason']='LS_DEPTH_REPAIR_WITH_RECENT_COOLDOWN'
+            elif depth_targets and not depth_eligible:
+                extra['depth220_repair_reason']='LS_DEPTH_RETRY_COOLDOWN'
+            self._set(status='PARTIAL',reason='LS_SYMBOL_RETRY_COOLDOWN',
+                      recent_cooldown_skipped=len(recent_cooldown),
+                      recent_cooldown_examples=recent_cooldown[:20],
+                      asof=stamp(current),**extra)
+        else:
+            self._set(recent_cooldown_skipped=len(recent_cooldown),
+                      recent_cooldown_examples=recent_cooldown[:20],asof=stamp(current))
         eligible=recent_eligible+depth_eligible
+        if not eligible:
+            return self.snapshot()
         try: n = int(max_calls if max_calls is not None else os.getenv('KRX_DAILY_REPAIR_BATCH','30'))
         except (ValueError,TypeError):n=30
         n=max(0,min(n,30))

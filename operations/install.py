@@ -13,6 +13,8 @@ try:
     from .nxt_lane_repair_r8_3_1 import patch_dashboard_file as _nxt_r8_patch_dashboard, selftest as _nxt_r8_selftest
     from .ls_auth_recovery_r9 import selftest as _ls_auth_recovery_selftest
     from .ls_token_refresh_r10 import install as _ls_token_refresh_install, selftest as _ls_token_refresh_selftest
+    from .runtime_slim_r11 import apply as _runtime_slim_apply, selftest as _runtime_slim_selftest
+    from .krx_session_calendar_r11 import apply as _krx_session_calendar_apply, selftest as _krx_session_calendar_selftest
 except ImportError:
     from apply_limit_attack_live_v1 import patch_all as _limit_attack_patch_all
     from apply_runtime_resource_guard_r2 import patch_all as _runtime_resource_guard_patch_all
@@ -21,6 +23,8 @@ except ImportError:
     from nxt_lane_repair_r8_3_1 import patch_dashboard_file as _nxt_r8_patch_dashboard, selftest as _nxt_r8_selftest
     from ls_auth_recovery_r9 import selftest as _ls_auth_recovery_selftest
     from ls_token_refresh_r10 import install as _ls_token_refresh_install, selftest as _ls_token_refresh_selftest
+    from runtime_slim_r11 import apply as _runtime_slim_apply, selftest as _runtime_slim_selftest
+    from krx_session_calendar_r11 import apply as _krx_session_calendar_apply, selftest as _krx_session_calendar_selftest
 
 MARK='OPERATIONS_PROJECTION_V1'
 SYNC_MARK='US_PRE_NXT_SYNC_V1_HOOK'
@@ -221,6 +225,15 @@ if __name__=='__main__':
 
     patch(sys.argv[1])
 
+    # R11: read-path memory guard (5s response cache, copy-free live overlay).
+    print("RUNTIME_SLIM_R11", _runtime_slim_apply(sys.argv[1]))
+    print("RUNTIME_SLIM_R11_SELFTEST", _runtime_slim_selftest(sys.argv[1]))
+
+    # R11: exchange-holiday routing for market_session_now() in the engine module.
+    engine_path=sys.argv[2] if len(sys.argv) > 2 else str(ops_root.parent / '오백종목_섹터에너지_알파하이킨아시_통합_V1_0.py')
+    print("KRX_SESSION_CALENDAR_R11", _krx_session_calendar_apply(engine_path))
+    print("KRX_SESSION_CALENDAR_R11_SELFTEST", _krx_session_calendar_selftest(engine_path))
+
     # Additive LS full-market feed: no new server or broker credentials.
     from operations.ls_fullmarket_feed_v1 import inject_main as _inject_ls_fullmarket_main
     print("LS_FULLMARKET_FEED_V1_HOOK", _inject_ls_fullmarket_main(sys.argv[1]))
@@ -229,3 +242,6 @@ if __name__=='__main__':
 
     result=unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.loadTestsFromName("operations.test_ls_token_refresh_r10"))
     if not result.wasSuccessful():raise RuntimeError("LS_TOKEN_REFRESH_R10_TEST_FAILED")
+
+    result=unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.loadTestsFromName("operations.test_history_repair_partial_r11"))
+    if not result.wasSuccessful():raise RuntimeError("HISTORY_REPAIR_PARTIAL_R11_TEST_FAILED")
