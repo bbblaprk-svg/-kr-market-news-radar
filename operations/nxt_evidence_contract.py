@@ -110,8 +110,13 @@ def project_board(ops,e,snap,lane,q,lane_rows,session_active):
     # Coverage is never inferred from a non-empty snapshot; unimplemented lane proof remains pending.
     lane_complete=bool(lane=="NXT_POST_ACCEL_LANE" and snapshot_ready(snap,e,now,session_active))
     status="READY" if lane_complete else "PENDING"
-    return {"market":"NXT","status":status,"rows":(focus+monitor)[offset:offset+limit],"total":len(rows),"offset":offset,
-            "focus_total":len(focus),"monitor_total":len(monitor),"registry_total":len(rows),"monitor_rows":monitor[offset:offset+limit],
+    page=(focus+monitor)[offset:offset+limit]
+    monitor_page=monitor[offset:offset+limit]
+    # BANDWIDTH_GUARD_V1: with no focus rows the page already is the monitor page,
+    # so monitor_rows only repeated every row (about 40% of the NXT response).
+    duplicate_page=bool(page) and len(page)==len(monitor_page) and [r.get("code") for r in page]==[r.get("code") for r in monitor_page]
+    return {"market":"NXT","status":status,"rows":page,"total":len(rows),"offset":offset,
+            "focus_total":len(focus),"monitor_total":len(monitor),"registry_total":len(rows),"monitor_rows":[] if duplicate_page else monitor_page,
             "research_rows":[],"research_total":0,"pool_status":"CURRENT_FOCUS" if focus else "DATA_PENDING" if not lane_complete else "NO_CURRENT_FOCUS",
             "nxt_eod_retained":not active,"nxt_eod_trade_date":snap.get("trade_date"),"nxt_authority_total":snap.get("authority_total"),
             "candidate_refresh_at":snap.get("captured_at"),"state_refresh_at":ops.runtime.get("state_refresh_at"),
