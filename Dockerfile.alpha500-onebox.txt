@@ -31789,8 +31789,10 @@ RUN python -m py_compile /tmp/apply_nxt_v522_runtime_correction.py /tmp/nxt_v522
 # CRITICAL_STATE_PERSISTENCE_V1_BUILD_MARKER
 # OPERATIONS_PROJECTION_V1: additive same-service dashboard; all earlier collector layers unchanged.
 COPY operations /app/operations
-RUN python /app/operations/install.py /app/오백종목_통합엔진_웹서비스_V1_0.py \
- && python -m py_compile /app/operations/*.py /app/오백종목_통합엔진_웹서비스_V1_0.py \
+# R11: the engine module is passed too, so the KRX holiday calendar patch lands
+# in market_session_now() at build time (one patch point, no runtime monkeypatch).
+RUN python /app/operations/install.py /app/오백종목_통합엔진_웹서비스_V1_0.py /app/오백종목_섹터에너지_알파하이킨아시_통합_V1_0.py \
+ && python -m py_compile /app/operations/*.py /app/오백종목_통합엔진_웹서비스_V1_0.py /app/오백종목_섹터에너지_알파하이킨아시_통합_V1_0.py \
  && PYTHONPATH=/app python -m unittest operations.test_engine -q
 # Add to Dockerfile.alpha500-onebox.txt after Python dependencies and before final runtime start.
 COPY smart_reaccel_mtf_backtest.py /app/smart_reaccel_mtf_backtest.py
