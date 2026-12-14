@@ -6682,7 +6682,7 @@ async function refresh(){
  }catch(e){document.getElementById('candidateStatus').textContent='RESULT ERROR';document.getElementById('candidateLive').textContent=String(e);document.getElementById('candidateRank').textContent='-'}
 }
 async function runScan(){try{const z=await fetch('/api/run',{method:'POST',cache:'no-store'});if(z.status===409)alert('이미 판정이 실행 중입니다.');refresh()}catch(e){alert(e)}}
-refresh();setInterval(refresh,3000);
+refresh();setInterval(refresh,30000);
 </script></body></html>'''
         self._html(200, page)
 
