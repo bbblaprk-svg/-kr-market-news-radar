@@ -29,7 +29,7 @@ jobs:
             echo "Outside NOVA market window; skip."
             exit 0
           fi
-          URL="${NOVA_RENDER_URL%/}/healthz"
+          URL="${NOVA_RENDER_URL%/}/health"
           curl --fail --silent --show-error \
                --retry 5 --retry-delay 15 --retry-all-errors \
                --connect-timeout 20 --max-time 90 \
