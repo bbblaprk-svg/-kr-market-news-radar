@@ -29524,16 +29524,423 @@ print('FULLMARKET_V3_AND_EOD_NEXTDAY_V4_BUILD_VALIDATION_PASS')
 PY
 
 # SURVIVAL_GUARD_V1_DEPLOY_BEGIN
+ENV SURVIVAL_X2_BOARD_MODE=REPLACE \
+    SURVIVAL_X2_BOARD_TTL_SECONDS=14400
+
+COPY <<'X2_SURVIVAL_BOARD_PY_9F21' /app/x2_survival_board.py
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""X2 스캔 결과 -> radar survival_guard 보드 변환·검문 모듈.
+
+역할
+- `scripts/x2_v17_realtime_scan.py`(X2_V17_SCAN_V2) 의 JSON 을 survival_guard 가 읽는
+  후보 보드(schema X2_SURVIVAL_BOARD_V1)로 정규화한다.
+- 스캔이 이미 걸러낸 것을 **서버에서 한 번 더** 확인한다(2차 검문소). 즉
+  · `avg_turnover_20d` < 100억 원  → 후보에서 제외(유입 0)
+  · `PRE_LATENT` / `WATCH_TREND`  → `REJECT_RISK`(BUY 불가)
+  · 당일 +5% 초과(추격) / +15% 이상(상한가 공격권) → `NO_CHASE`(대기)
+  · 손절가 없음·역전·8% 초과 → 후보에서 제외
+  · 🟡 주의 모드 → 매수 1종목만, 1회 위험 0.5%  ·  🔴 위험 모드 → 후보 0
+- 결과 보드는 `/data/x2_survival_board.json` 에 남고, survival_guard 브리지가
+  V4 EOD 보드보다 우선해서 읽는다(신선도 TTL 안에서).
+"""
+from __future__ import annotations
+import json, math, os
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Mapping, Optional
+
+ENGINE = 'X2_SURVIVAL_BOARD_V1_0'
+SCHEMA = 'X2_SURVIVAL_BOARD_V1'
+
+LIQ_MIN_KRW = 10_000_000_000      # 20일 평균 거래대금 100억 원
+CHASE_DAY_PCT_MAX = 5.0           # 당일 +5% 초과는 추격 금지
+LIMIT_ATTACK_DAY_PCT = 15.0       # +15% 이상은 상한가 공격권(관찰 전용)
+STOP_MAX_PCT = 8.0                # 손절 8% 상한
+RISK_BLOCK_STATES = {'PRE_LATENT', 'WATCH_TREND'}
+MODES = {'NORMAL', 'CAUTION', 'DANGER'}
+MODE_EMOJI = {'NORMAL': '🟢', 'CAUTION': '🟡', 'DANGER': '🔴'}
+MODE_RISK_PCT = {'NORMAL': 1.0, 'CAUTION': 0.5, 'DANGER': 0.0}
+MAX_ROWS = 12
+MAX_WATCH_ROWS = 6
+MAX_DROP_LIST = 20
+DEFAULT_TTL_SECONDS = 4 * 3600
+KST = timezone(timedelta(hours=9))
+
+
+def fnum(v, default=math.nan) -> float:
+    try:
+        if v is None or v == '':
+            return default
+        x = float(str(v).replace(',', '').replace('%', '').strip())
+        return x if math.isfinite(x) else default
+    except Exception:
+        return default
+
+
+def sstr(v) -> str:
+    s = str(v if v is not None else '').strip()
+    if s.endswith('.0'):
+        s = s[:-2]
+    return s.zfill(6) if s.isdigit() and len(s) <= 6 else s
+
+
+def iso_kst(dt: Optional[datetime] = None) -> str:
+    return (dt or datetime.now(KST)).astimezone(KST).isoformat()
+
+
+def parse_iso(s) -> Optional[datetime]:
+    try:
+        d = datetime.fromisoformat(str(s))
+        return d if d.tzinfo else d.replace(tzinfo=KST)
+    except Exception:
+        return None
+
+
+def market_mode(payload: Mapping[str, Any]) -> Dict[str, Any]:
+    """스캔의 시장모드(🟢🟡🔴)를 읽는다. 모드가 없거나 해석 불가면 🔴(후보 0)로 본다."""
+    mm = payload.get('market_mode') if isinstance(payload.get('market_mode'), Mapping) else {}
+    raw = str(mm.get('mode') or '').strip().upper()
+    if raw not in MODES:
+        banner = str(mm.get('banner') or payload.get('market_mode_text') or '')
+        if '🔴' in banner or '위험' in banner:
+            raw = 'DANGER'
+        elif '🟡' in banner or '주의' in banner:
+            raw = 'CAUTION'
+        elif '🟢' in banner or '정상' in banner:
+            raw = 'NORMAL'
+        else:
+            raw = 'DANGER'
+    risk = fnum(mm.get('risk_per_trade_pct'), MODE_RISK_PCT[raw])
+    if raw == 'DANGER':
+        risk = 0.0
+    reasons = [str(x) for x in (mm.get('reasons') or [])][:6]
+    return {
+        'mode': raw,
+        'emoji': MODE_EMOJI[raw],
+        'label': str(mm.get('label') or {'NORMAL': '정상', 'CAUTION': '주의', 'DANGER': '위험'}[raw]),
+        'risk_per_trade_pct': risk,
+        'banner': str(mm.get('banner') or payload.get('market_mode_text') or ''),
+        'reasons': reasons,
+        'source': 'SCAN' if str(mm.get('mode') or '').strip().upper() in MODES else 'INFERRED_OR_MISSING',
+    }
+
+
+def _row(c: Mapping[str, Any], rank: int, state: str, note: str) -> Dict[str, Any]:
+    px = fnum(c.get('signal_close'), fnum(c.get('entry_ref'), fnum(c.get('last_price'), fnum(c.get('close')))))
+    atr = fnum(c.get('atr14'))
+    return {
+        'code': sstr(c.get('code')),
+        'name': str(c.get('name') or ''),
+        'final_state': state,
+        'last_price': px,
+        'reference_price': px,           # ATR 확장(추격) 기준 = 신호일 종가
+        'mvwap100': px,                  # 일봉 스캔이라 세션 VWAP 이 없어 종가를 대체값으로 쓴다
+        'atr14': atr if math.isfinite(atr) and atr > 0 else None,
+        'day_change_pct': fnum(c.get('day_pct')),
+        'stop_price': fnum(c.get('stop_price')),
+        'entry_max_price': fnum(c.get('entry_max_price')),
+        'target_2r': fnum(c.get('target_2r')),
+        'target_3r': fnum(c.get('target_3r')),
+        'planned_r': fnum(c.get('planned_r')),
+        'risk_per_share': fnum(c.get('risk_per_share')),
+        'avg_turnover_20d_krw': fnum(c.get('avg_turnover_20d_krw'), fnum(c.get('avg_turnover_20d'))),
+        'v17_status': str(c.get('v17_status') or ''),
+        'v17_track': str(c.get('v17_track') or ''),
+        'x2_score': fnum(c.get('score')),
+        'chase_state_code': str(c.get('chase_state_code') or ''),
+        'survival_note': note,
+        'rank': 1000 - rank,             # 스캔 정렬 순서를 그대로 존중한다(앞이 우선)
+        'lane': 'X2',
+    }
+
+
+def board_from_scan(payload: Mapping[str, Any], received_at: Optional[str] = None) -> Dict[str, Any]:
+    """X2 스캔 JSON -> survival_guard 보드. 서버 쪽 2차 검문을 여기서 한다."""
+    if not isinstance(payload, Mapping):
+        raise ValueError('PAYLOAD_NOT_OBJECT')
+    mm = market_mode(payload)
+    buys = [c for c in (payload.get('buy_candidates') or payload.get('candidates') or []) if isinstance(c, Mapping)]
+    watches = [c for c in (payload.get('watch_only') or payload.get('watch_candidates') or []) if isinstance(c, Mapping)]
+    rows: List[Dict[str, Any]] = []
+    dropped: List[Dict[str, Any]] = []
+
+    def drop(c, reason):
+        if len(dropped) < MAX_DROP_LIST:
+            dropped.append({'code': sstr(c.get('code')), 'name': str(c.get('name') or ''), 'reason': reason})
+
+    if mm['mode'] == 'DANGER':
+        for c in buys:
+            drop(c, 'MARKET_MODE_DANGER')
+    else:
+        for i, c in enumerate(buys):
+            code = sstr(c.get('code'))
+            status = str(c.get('v17_status') or '').strip().upper()
+            turn = fnum(c.get('avg_turnover_20d_krw'), fnum(c.get('avg_turnover_20d')))
+            px = fnum(c.get('signal_close'), fnum(c.get('entry_ref'), fnum(c.get('last_price'), fnum(c.get('close')))))
+            stop = fnum(c.get('stop_price'))
+            emax = fnum(c.get('entry_max_price'))
+            day = fnum(c.get('day_pct'))
+            if not (code.isdigit() and len(code) == 6):
+                drop(c, 'BAD_CODE'); continue
+            if not math.isfinite(turn) or turn < LIQ_MIN_KRW:
+                drop(c, 'LIQUIDITY_BELOW_100EOK'); continue
+            if not math.isfinite(px) or px <= 0:
+                drop(c, 'PRICE_MISSING'); continue
+            if not math.isfinite(stop) or stop <= 0 or stop >= px:
+                drop(c, 'STOP_INVALID'); continue
+            if 100.0 * (px - stop) / px > STOP_MAX_PCT:
+                drop(c, 'STOP_TOO_WIDE'); continue
+            if status in RISK_BLOCK_STATES:
+                rows.append(_row(c, i, 'REJECT_RISK', 'RISK_STATE_EXCLUDED_' + status)); continue
+            state, note = 'BUY', 'X2_CONFIRMED'
+            if math.isfinite(day) and day >= LIMIT_ATTACK_DAY_PCT:
+                state, note = 'NO_CHASE', 'LIMIT_ATTACK_OBSERVE_ONLY'
+            elif math.isfinite(day) and day > CHASE_DAY_PCT_MAX:
+                state, note = 'NO_CHASE', 'CHASE_DAY_GT_5PCT'
+            elif math.isfinite(emax) and emax > 0 and px > emax:
+                state, note = 'NO_CHASE', 'ENTRY_MAX_EXCEEDED'
+            rows.append(_row(c, i, state, note))
+
+        if mm['mode'] == 'CAUTION':
+            kept = False
+            for r in rows:
+                if r['final_state'] != 'BUY':
+                    continue
+                if kept:
+                    r['final_state'] = 'NO_CHASE'
+                    r['survival_note'] = 'MODE_CAUTION_ONE_BUY_PER_DAY'
+                else:
+                    kept = True
+
+        for j, c in enumerate(watches[:MAX_WATCH_ROWS]):
+            code = sstr(c.get('code'))
+            if not (code.isdigit() and len(code) == 6):
+                drop(c, 'BAD_CODE_WATCH'); continue
+            note = str(c.get('watch_reason') or c.get('chase_reason') or c.get('blocked_reason') or 'WATCH_ONLY')[:120]
+            rows.append(_row(c, 500 + j, 'NO_CHASE', note))
+
+    rows = rows[:MAX_ROWS]
+    counts = {
+        'received_buy': len(buys), 'received_watch': len(watches), 'rows': len(rows),
+        'buy': sum(1 for r in rows if r['final_state'] == 'BUY'),
+        'no_chase': sum(1 for r in rows if r['final_state'] == 'NO_CHASE'),
+        'reject_risk': sum(1 for r in rows if r['final_state'] == 'REJECT_RISK'),
+        'dropped': len(dropped),
+    }
+    return {
+        'schema': SCHEMA,
+        'engine_version': ENGINE,
+        'scan_engine_version': str(payload.get('engine_version') or ''),
+        'scan_date': str(payload.get('scan_date') or ''),
+        'slot': str(payload.get('slot') or ''),
+        'scanned_at': str(payload.get('scanned_at') or ''),
+        'received_at': received_at or iso_kst(),
+        'market_mode': mm,
+        'risk_per_trade_pct': mm['risk_per_trade_pct'],
+        'counts': counts,
+        'rows': rows,
+        'dropped': dropped,
+        'rules': {
+            'liquidity_min_krw': LIQ_MIN_KRW,
+            'chase_day_pct_max': CHASE_DAY_PCT_MAX,
+            'limit_attack_day_pct': LIMIT_ATTACK_DAY_PCT,
+            'stop_max_pct': STOP_MAX_PCT,
+            'risk_state_blocked': sorted(RISK_BLOCK_STATES),
+            'vwap_proxy': 'SIGNAL_CLOSE',
+        },
+    }
+
+
+def freshness(board: Mapping[str, Any], now: Optional[datetime] = None,
+              ttl_seconds: int = DEFAULT_TTL_SECONDS) -> Dict[str, Any]:
+    """보드가 지금 세션에서 쓸 수 있는지 판정한다."""
+    if not isinstance(board, Mapping) or not board:
+        return {'present': False, 'fresh': False, 'age_seconds': None, 'ttl_seconds': ttl_seconds}
+    at = parse_iso(board.get('received_at'))
+    now = (now or datetime.now(KST)).astimezone(KST)
+    age = (now - at).total_seconds() if at else None
+    fresh = bool(age is not None and 0 <= age <= ttl_seconds)
+    return {
+        'present': True,
+        'fresh': fresh,
+        'age_seconds': int(age) if age is not None else None,
+        'ttl_seconds': ttl_seconds,
+        'received_at': board.get('received_at'),
+        'scan_date': board.get('scan_date'),
+        'slot': board.get('slot'),
+        'mode': (board.get('market_mode') or {}).get('mode'),
+        'counts': board.get('counts'),
+        'risk_per_trade_pct': board.get('risk_per_trade_pct'),
+    }
+
+
+def guard_payload(board: Mapping[str, Any]) -> Dict[str, Any]:
+    """보드 -> survival_guard 입력 payload(candidates)."""
+    return {'candidates': list((board or {}).get('rows') or []),
+            'source': 'X2_SURVIVAL_BOARD', 'scan_date': (board or {}).get('scan_date')}
+
+
+def merge_with_v4(board: Mapping[str, Any], v4_payload: Mapping[str, Any]) -> Dict[str, Any]:
+    """X2 행 다음에 V4 보드 행을 붙이되, 같은 종목은 X2 행만 남긴다."""
+    rows = list((board or {}).get('rows') or [])
+    seen = {r.get('code') for r in rows}
+    extra = []
+    obj = v4_payload or {}
+    cands = obj.get('candidates') if isinstance(obj.get('candidates'), list) else []
+    if not cands:
+        for k in ('rows', 'items', 'stocks', 'board', 'result', 'data'):
+            v = obj.get(k)
+            if isinstance(v, list):
+                cands = v; break
+            if isinstance(v, Mapping):
+                for kk in ('candidates', 'rows', 'items', 'stocks'):
+                    if isinstance(v.get(kk), list):
+                        cands = v[kk]; break
+                if cands:
+                    break
+    for c in cands:
+        if not isinstance(c, Mapping):
+            continue
+        code = sstr(c.get('code') or c.get('symbol') or c.get('ticker'))
+        if code in seen:
+            continue
+        seen.add(code)
+        extra.append(dict(c, lane=str(c.get('lane') or 'V4')))
+    return {'candidates': rows + extra, 'source': 'X2_MERGE_V4',
+            'scan_date': (board or {}).get('scan_date')}
+
+
+def load(path: str) -> Dict[str, Any]:
+    p = os.fspath(path)
+    try:
+        with open(p, 'r', encoding='utf-8') as fh:
+            obj = json.load(fh)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def save(path: str, board: Mapping[str, Any]) -> None:
+    """원자적 쓰기(중간에 읽는 쪽이 깨진 파일을 보지 않게)."""
+    p = os.fspath(path)
+    d = os.path.dirname(p) or '.'
+    os.makedirs(d, exist_ok=True)
+    tmp = p + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        json.dump(board, fh, ensure_ascii=False, indent=1, default=str)
+    os.replace(tmp, p)
+
+
+def _q(**kw):
+    """테스트용 X2 후보 1건(실제 스캔 필드 이름 그대로)."""
+    base = {'code': '111111', 'name': '테스트A', 'v17_status': 'PRE_EXPLOSION_ARMED',
+            'signal_close': 10000, 'stop_price': 9550, 'entry_max_price': 10400, 'atr14': 300,
+            'day_pct': 1.5, 'target_2r': 10900, 'target_3r': 11350, 'risk_per_share': 450,
+            'planned_r': 2.0, 'avg_turnover_20d_krw': 30_000_000_000, 'score': 12.5,
+            'chase_state_code': 'OK'}
+    base.update(kw)
+    return base
+
+
+def selftest() -> Dict[str, Any]:
+    checks = []
+
+    def ok(name, cond, detail=None):
+        checks.append((name, bool(cond), detail))
+        assert cond, (name, detail)
+
+    # 1) 🟢 정상: 후보 1건 통과 + 손절/위험/2R 필드 보존
+    b = board_from_scan({'engine_version': 'X2_V17_SCAN_V2', 'scan_date': '2026-01-15', 'slot': '09:20',
+                         'market_mode': {'mode': 'NORMAL', 'risk_per_trade_pct': 1.0},
+                         'buy_candidates': [_q()]})
+    ok('normal_one_buy', b['counts']['buy'] == 1 and b['counts']['rows'] == 1, b['counts'])
+    r0 = b['rows'][0]
+    ok('row_fields', r0['final_state'] == 'BUY' and r0['stop_price'] == 9550 and r0['target_2r'] == 10900, r0)
+    ok('row_lane_rank', r0['lane'] == 'X2' and r0['rank'] == 1000, r0['rank'])
+    ok('risk_pct_normal', b['risk_per_trade_pct'] == 1.0, b['risk_per_trade_pct'])
+
+    # 2) 🔴 위험: 후보 0 + 사유 보존
+    bd = board_from_scan({'market_mode': {'mode': 'DANGER', 'risk_per_trade_pct': 0.0},
+                          'buy_candidates': [_q(), _q(code='222222')]})
+    ok('danger_zero_rows', bd['counts']['rows'] == 0 and bd['counts']['dropped'] == 2, bd['counts'])
+    ok('danger_reason', bd['dropped'][0]['reason'] == 'MARKET_MODE_DANGER', bd['dropped'])
+
+    # 3) 시장모드 없음 → 🔴(후보 0)
+    bn = board_from_scan({'buy_candidates': [_q()]})
+    ok('missing_mode_danger', bn['market_mode']['mode'] == 'DANGER' and bn['counts']['buy'] == 0, bn['market_mode'])
+
+    # 4) 20일 평균 거래대금 100억 미만 → 유입 차단
+    bl = board_from_scan({'market_mode': {'mode': 'NORMAL'}, 'buy_candidates': [_q(avg_turnover_20d_krw=8_000_000_000)]})
+    ok('liquidity_block', bl['counts']['rows'] == 0 and bl['dropped'][0]['reason'] == 'LIQUIDITY_BELOW_100EOK', bl['dropped'])
+    ok('liquidity_edge_pass', board_from_scan({'market_mode': {'mode': 'NORMAL'}, 'buy_candidates': [_q(avg_turnover_20d_krw=10_000_000_000)]})['counts']['buy'] == 1)
+
+    # 5) PRE_LATENT / WATCH_TREND → REJECT_RISK (BUY 아님)
+    for st in ('PRE_LATENT', 'WATCH_TREND'):
+        br = board_from_scan({'market_mode': {'mode': 'NORMAL'}, 'buy_candidates': [_q(v17_status=st)]})
+        ok('risk_state_' + st, br['counts']['buy'] == 0 and br['counts']['reject_risk'] == 1, br['counts'])
+
+    # 6) 추격: 당일 +6% → NO_CHASE, +16% → NO_CHASE(상한가 관찰)
+    b6 = board_from_scan({'market_mode': {'mode': 'NORMAL'}, 'buy_candidates': [_q(day_pct=6.0)]})
+    ok('chase_6pct', b6['counts']['buy'] == 0 and b6['rows'][0]['survival_note'] == 'CHASE_DAY_GT_5PCT', b6['rows'][0])
+    b16 = board_from_scan({'market_mode': {'mode': 'NORMAL'}, 'buy_candidates': [_q(day_pct=16.0)]})
+    ok('limit_attack', b16['counts']['buy'] == 0 and b16['rows'][0]['survival_note'] == 'LIMIT_ATTACK_OBSERVE_ONLY', b16['rows'][0])
+    ok('chase_edge_5pct', board_from_scan({'market_mode': {'mode': 'NORMAL'}, 'buy_candidates': [_q(day_pct=5.0)]})['counts']['buy'] == 1)
+
+    # 7) 손절 8% 초과 / 손절 역전 → 제외
+    bw = board_from_scan({'market_mode': {'mode': 'NORMAL'}, 'buy_candidates': [_q(stop_price=9000)]})
+    ok('stop_too_wide', bw['counts']['rows'] == 0 and bw['dropped'][0]['reason'] == 'STOP_TOO_WIDE', bw['dropped'])
+    bi = board_from_scan({'market_mode': {'mode': 'NORMAL'}, 'buy_candidates': [_q(stop_price=10100)]})
+    ok('stop_invalid', bi['counts']['rows'] == 0 and bi['dropped'][0]['reason'] == 'STOP_INVALID', bi['dropped'])
+
+    # 8) 추격 금지선(entry_max) 위 → NO_CHASE
+    be = board_from_scan({'market_mode': {'mode': 'NORMAL'}, 'buy_candidates': [_q(signal_close=10500, entry_max_price=10400, stop_price=10000)]})
+    ok('entry_max_exceeded', be['counts']['buy'] == 0 and be['rows'][0]['survival_note'] == 'ENTRY_MAX_EXCEEDED', be['rows'][0])
+
+    # 9) 🟡 주의: 매수 1종목만 + 위험 0.5%
+    bc = board_from_scan({'market_mode': {'mode': 'CAUTION', 'risk_per_trade_pct': 0.5},
+                          'buy_candidates': [_q(code='111111'), _q(code='222222', score=11.0), _q(code='333333', score=10.0)]})
+    ok('caution_one_buy', bc['counts']['buy'] == 1 and bc['counts']['no_chase'] == 2, bc['counts'])
+    ok('caution_risk_half', bc['risk_per_trade_pct'] == 0.5, bc['risk_per_trade_pct'])
+    ok('caution_first_kept', bc['rows'][0]['final_state'] == 'BUY' and bc['rows'][0]['code'] == '111111', bc['rows'][0])
+
+    # 10) 관찰(WATCH) 행은 NO_CHASE 로만 들어간다
+    bwa = board_from_scan({'market_mode': {'mode': 'NORMAL'}, 'buy_candidates': [_q()],
+                           'watch_only': [{'code': '444444', 'name': '관찰', 'signal_close': 5000, 'stop_price': 4750,
+                                           'day_pct': 6.7, 'avg_turnover_20d_krw': 20_000_000_000,
+                                           'watch_reason': '당일 +6.7% — 추격 금지'}]})
+    ok('watch_no_chase', bwa['counts']['watch' if False else 'no_chase'] == 1 and bwa['counts']['buy'] == 1, bwa['counts'])
+
+    # 11) 신선도 판정
+    fr = freshness(b, now=parse_iso(b['received_at']) + timedelta(seconds=60), ttl_seconds=3600)
+    ok('freshness_fresh', fr['fresh'] is True and fr['age_seconds'] == 60, fr)
+    fr2 = freshness(b, now=parse_iso(b['received_at']) + timedelta(seconds=7200), ttl_seconds=3600)
+    ok('freshness_stale', fr2['fresh'] is False, fr2)
+    ok('freshness_absent', freshness({})['present'] is False)
+
+    # 12) V4 병합: 같은 종목은 X2 행만
+    mg = merge_with_v4(b, {'candidates': [{'code': '111111', 'name': '중복', 'final_state': 'BUY'},
+                                          {'code': '555555', 'name': 'V4만', 'final_state': 'BUY'}]})
+    codes = [x['code'] for x in mg['candidates']]
+    ok('merge_dedupe', codes == ['111111', '555555'], codes)
+
+    return {'engine': ENGINE, 'status': 'PASS', 'checks': len(checks),
+            'names': [c[0] for c in checks]}
+
+
+if __name__ == '__main__':
+    print(json.dumps(selftest(), ensure_ascii=False, indent=1))
+X2_SURVIVAL_BOARD_PY_9F21
+
 COPY <<'SURVIVAL_GUARD_V1_PY_9F21' /app/survival_guard_v1.py
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 from __future__ import annotations
-import json, math, os
+import copy, json, math, os
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any, Mapping
 
-ENGINE_VERSION="SURVIVAL_GUARD_V1_3_VIRTUAL_ACCOUNT"
+ENGINE_VERSION="SURVIVAL_GUARD_V1_4_X2_BOARD_LANE"
 BUY={'BUY','ENTRY_CORE'}
 ARMED={'BUY_ARMED','PRIMARY_SELECTED','PRIMARY_RESERVE','HYBRID_PRIME','HYBRID_ARMED','PRE_EXPLOSION_ARMED','ACTION','TRIGGER','EARLY_TRIGGER','SHOCK_TRIGGER','V_TURN_TRIGGER'}
 NO_CHASE={'NO_CHASE','WAIT_POOR_RR'}
@@ -29677,7 +30084,7 @@ def nums(row):
 def evaluate_candidate(row,account,cfg):
     n=nums(row); us=state(row); gate,reason=upstream_gate(us)
     mode='VIRTUAL' if (account or {}).get('virtual') else ('REAL' if account else 'NONE')
-    out={'symbol':code(first(row,'code','symbol','ticker')),'name':str(first(row,'name','stock_name') or ''),'upstream_state':us,'upstream_gate':gate,'rank':n['rank'],'account_mode':mode}
+    out={'symbol':code(first(row,'code','symbol','ticker')),'name':str(first(row,'name','stock_name') or ''),'upstream_state':us,'upstream_gate':gate,'rank':n['rank'],'account_mode':mode,'lane':str(first(row,'lane') or '') or 'UNKNOWN','upstream_note':str(first(row,'survival_note') or '')}
     if gate=='PENDING': return {**out,'final_action':'DATA_PENDING','reason':reason}
     if gate=='BLOCK': return {**out,'final_action':'BLOCK_BUY','reason':reason}
     if gate=='NO_CHASE': return {**out,'final_action':'WAIT_PULLBACK','reason':reason}
@@ -29807,7 +30214,22 @@ def selftest():
     acc2,status2,mode2,_=load_account_or_virtual('/nonexistent/account.json',off)
     assert acc2 is None and mode2=='NONE'
     assert evaluate_candidate(q,acc2,off)['final_action']=='WAIT_ACCOUNT_DATA'
-    return {'engine':ENGINE_VERSION,'status':'PASS','virtual_mode':'PASS','checks':18}
+    # ── X2 보드 레인 (x2_survival_board 가 만든 행) ───────────────────
+    x2row={'code':'005930','name':'X2','final_state':'BUY','lane':'X2','survival_note':'X2_CONFIRMED','last_price':70000,'mvwap100':70000,'reference_price':70000,'atr14':1500,'day_change_pct':1.2,'stop_price':66850,'rank':1000}
+    d5=evaluate_candidate(x2row,acc,vc)
+    assert d5['final_action']=='BUY' and d5['lane']=='X2' and d5['upstream_note']=='X2_CONFIRMED', d5
+    d5p=evaluate_payload({'candidates':[x2row]},acc,status,vc,mode)['candidate_decisions'][0]
+    assert d5p['approved_position_pct']>0, d5p
+    no_chase_row=dict(x2row,code='000660',final_state='NO_CHASE',survival_note='CHASE_DAY_GT_5PCT')
+    d6=evaluate_candidate(no_chase_row,acc,vc)
+    assert d6['final_action']=='WAIT_PULLBACK' and d6['upstream_note']=='CHASE_DAY_GT_5PCT', d6
+    risk_row=dict(x2row,code='035420',final_state='REJECT_RISK',survival_note='RISK_STATE_EXCLUDED_PRE_LATENT')
+    assert evaluate_candidate(risk_row,acc,vc)['final_action']=='BLOCK_BUY'
+    # 🟡 주의(위험 0.5%) 면 같은 후보라도 승인 비중이 절반이 된다
+    half=copy.copy(vc); half.max_risk_per_trade_pct=0.5
+    h=evaluate_payload({'candidates':[x2row]},acc,status,half,mode)['candidate_decisions'][0]
+    assert abs(h['approved_position_pct']-d5p['approved_position_pct']/2)<0.02, (h,d5p)
+    return {'engine':ENGINE_VERSION,'status':'PASS','virtual_mode':'PASS','x2_lane':'PASS','checks':25}
 
 if __name__=='__main__': print(json.dumps(selftest(),ensure_ascii=False,indent=2))
 SURVIVAL_GUARD_V1_PY_9F21
@@ -29815,90 +30237,383 @@ SURVIVAL_GUARD_V1_PY_9F21
 COPY <<'SURVIVAL_GUARD_V1_HTTP_PY_9F21' /app/survival_guard_v1_http_bridge.py
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""survival_guard HTTP bridge — V1.1 (X2 스캔 레인 연결)
+
+- GET  /api/context/survival-v1/health | /latest | /run
+- GET  /api/context/survival-v1/x2-board      : 마지막으로 받은 X2 보드 요약
+- POST /api/context/survival-v1/x2-board      : X2 스캔 JSON 푸시 -> 보드 저장 -> 즉시 판정
+- POST /api/context/survival-v1/run           : 즉시 재판정
+
+소스 우선순위: X2 보드(신선도 TTL 안) > V4 EOD 보드/컨펌. `SURVIVAL_X2_BOARD_MODE` 로
+REPLACE(기본)/MERGE/OFF 를 고른다. X2 보드가 🟡 주의면 1회 위험을 보드의 0.5%로 낮춘다.
+"""
 from __future__ import annotations
-import json,os,threading
-from datetime import datetime,timedelta,timezone
+import copy, json, os, threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any,Dict,Optional,Tuple
+from typing import Any, Dict, Optional, Tuple
 import survival_guard_v1 as sg
-KST=timezone(timedelta(hours=9))
+import x2_survival_board as x2b
+KST = timezone(timedelta(hours=9))
+BODY_MAX_BYTES = 512 * 1024
+
+
 class SurvivalGuardBridge:
-    VERSION='SURVIVAL_GUARD_V1_HTTP_BRIDGE_1_0'
+    VERSION = 'SURVIVAL_GUARD_V1_HTTP_BRIDGE_1_1_X2_LANE'
+
     def __init__(self):
-        self.enabled=os.getenv('SURVIVAL_GUARD_V1_ENABLED','true').lower() in {'1','true','yes','on'}; self.interval=max(60,int(os.getenv('SURVIVAL_GUARD_V1_INTERVAL_SECONDS','120'))); self.start_delay=max(15,int(os.getenv('SURVIVAL_GUARD_V1_START_DELAY_SECONDS','75')))
-        self.board_file=os.getenv('V4_BOARD_FILE','/data/eod_nextday_board.json'); self.confirm_file=os.getenv('V4_CONFIRM_OUTPUT','/data/results/fullmarket_v4_nextday_confirm.json'); self.account_file=os.getenv('SURVIVAL_ACCOUNT_FILE','/data/survival_account.json'); self.latest_file=os.getenv('SURVIVAL_GUARD_V1_LATEST_FILE','/data/results/survival_guard_v1_latest.json')
-        self.cfg=sg.Config()
-        self.runtime={'status':'INIT','last_started_at':None,'last_completed_at':None,'last_error':None,'last_phase':None}; self._lock=threading.Lock(); self._thread=None; self._stop=threading.Event()
-    def now(self): return datetime.now(KST)
+        self.enabled = os.getenv('SURVIVAL_GUARD_V1_ENABLED', 'true').lower() in {'1', 'true', 'yes', 'on'}
+        self.interval = max(60, int(os.getenv('SURVIVAL_GUARD_V1_INTERVAL_SECONDS', '120')))
+        self.start_delay = max(15, int(os.getenv('SURVIVAL_GUARD_V1_START_DELAY_SECONDS', '75')))
+        self.board_file = os.getenv('V4_BOARD_FILE', '/data/eod_nextday_board.json')
+        self.confirm_file = os.getenv('V4_CONFIRM_OUTPUT', '/data/results/fullmarket_v4_nextday_confirm.json')
+        self.account_file = os.getenv('SURVIVAL_ACCOUNT_FILE', '/data/survival_account.json')
+        self.latest_file = os.getenv('SURVIVAL_GUARD_V1_LATEST_FILE', '/data/results/survival_guard_v1_latest.json')
+        # X2 레인
+        self.x2_board_file = os.getenv('SURVIVAL_X2_BOARD_FILE', '/data/x2_survival_board.json')
+        self.x2_token = str(os.getenv('SURVIVAL_X2_TOKEN', '') or '').strip()
+        self.x2_ttl = max(300, int(os.getenv('SURVIVAL_X2_BOARD_TTL_SECONDS', '14400')))
+        self.x2_mode = str(os.getenv('SURVIVAL_X2_BOARD_MODE', 'REPLACE') or 'REPLACE').strip().upper()
+        if self.x2_mode not in {'REPLACE', 'MERGE', 'OFF'}:
+            self.x2_mode = 'REPLACE'
+        self.x2_last_ingest: Dict[str, Any] = {}
+        self.cfg = sg.Config()
+        self.runtime = {'status': 'INIT', 'last_started_at': None, 'last_completed_at': None,
+                        'last_error': None, 'last_phase': None}
+        self._lock = threading.Lock()
+        self._thread = None
+        self._stop = threading.Event()
+
+    def now(self):
+        return datetime.now(KST)
+
     def phase(self):
-        hm=self.now().hour*60+self.now().minute
-        return 'EOD_BOARD' if hm>=930 else ('NEXTDAY_CONFIRM' if hm>=510 else 'PREOPEN_BOARD')
-    def read(self,p):
-        q=Path(p)
-        if not q.exists(): return {}
-        try: return json.loads(q.read_text(encoding='utf-8'))
-        except Exception: return {}
-    def write(self,o):
-        p=Path(self.latest_file); p.parent.mkdir(parents=True,exist_ok=True); t=p.with_suffix(p.suffix+'.tmp'); t.write_text(json.dumps(o,ensure_ascii=False,indent=2,default=str),encoding='utf-8'); t.replace(p)
-    def run_once(self,reason='interval'):
-        if not self.enabled: return {'status':'DISABLED','engine':sg.ENGINE_VERSION}
-        if not self._lock.acquire(blocking=False): return {'status':'BUSY','engine':sg.ENGINE_VERSION}
+        hm = self.now().hour * 60 + self.now().minute
+        return 'EOD_BOARD' if hm >= 930 else ('NEXTDAY_CONFIRM' if hm >= 510 else 'PREOPEN_BOARD')
+
+    def read(self, p):
+        q = Path(p)
+        if not q.exists():
+            return {}
         try:
-            ph=self.phase(); self.runtime.update(status='RUNNING',last_started_at=self.now().isoformat(),last_phase=ph,last_error=None); source=self.confirm_file if ph=='NEXTDAY_CONFIRM' else self.board_file; obj=self.read(source); account,ast,amode,raw_ast=sg.load_account_or_virtual(self.account_file,self.cfg); res=sg.evaluate_payload(obj,account,ast,self.cfg,amode); res.update({'status':'READY','phase':ph,'source_file':source,'generated_at':self.now().isoformat(),'bridge':self.VERSION,'account_mode':amode,'account_raw_status':raw_ast}); self.write(res); self.runtime.update(status='READY',last_completed_at=self.now().isoformat())
-            top=[{'symbol':x.get('symbol'),'name':x.get('name'),'upstream':x.get('upstream_state'),'final':x.get('final_action')} for x in res.get('candidate_decisions',[])[:5]]; print('SURVIVAL_V1_RESULT '+json.dumps({'phase':ph,'account':ast,'account_mode':amode,'counts':res.get('counts'),'top':top},ensure_ascii=False),flush=True); return res
+            return json.loads(q.read_text(encoding='utf-8'))
+        except Exception:
+            return {}
+
+    def write(self, o):
+        p = Path(self.latest_file)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        t = p.with_suffix(p.suffix + '.tmp')
+        t.write_text(json.dumps(o, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+        t.replace(p)
+
+    # ── X2 레인 ────────────────────────────────────────────────────────
+    def x2_status(self) -> Dict[str, Any]:
+        board = x2b.load(self.x2_board_file) if self.x2_mode != 'OFF' else {}
+        st = x2b.freshness(board, now=self.now(), ttl_seconds=self.x2_ttl)
+        st.update({'file': self.x2_board_file, 'policy': self.x2_mode,
+                   'token_required': bool(self.x2_token), 'engine': x2b.ENGINE,
+                   'active': bool(st.get('fresh') and self.x2_mode != 'OFF'),
+                   'risk_per_trade_pct': board.get('risk_per_trade_pct'),
+                   'banner': (board.get('market_mode') or {}).get('banner', ''),
+                   'rows_preview': [{'code': r.get('code'), 'name': r.get('name'),
+                                     'state': r.get('final_state'), 'note': r.get('survival_note')}
+                                    for r in (board.get('rows') or [])[:6]],
+                   'dropped': (board.get('dropped') or [])[:10]})
+        if self.x2_last_ingest:
+            st['last_ingest'] = self.x2_last_ingest
+        return st
+
+    def board_payload(self):
+        """(payload, source_label, x2_meta, risk_pct_override, market_mode)"""
+        ph = self.phase()
+        v4 = self.read(self.confirm_file if ph == 'NEXTDAY_CONFIRM' else self.board_file)
+        meta = self.x2_status()
+        if meta.get('active'):
+            board = x2b.load(self.x2_board_file)
+            if self.x2_mode == 'MERGE':
+                payload = x2b.merge_with_v4(board, v4)
+                src = 'X2_BOARD_MERGE_V4'
+            else:
+                payload = x2b.guard_payload(board)
+                src = 'X2_BOARD'
+            risk = board.get('risk_per_trade_pct')
+            try:
+                risk = float(risk) if risk is not None else None
+            except Exception:
+                risk = None
+            return payload, src, meta, risk if (risk and risk > 0) else None, (board.get('market_mode') or {})
+        return v4, ('V4_CONFIRM' if ph == 'NEXTDAY_CONFIRM' else 'V4_BOARD'), meta, None, {}
+
+    def active_source(self) -> str:
+        return self.board_payload()[1]
+
+    def ingest(self, body, token=None):
+        if self.x2_token and str(token or '').strip() != self.x2_token:
+            return 401, {'status': 'UNAUTHORIZED', 'engine': sg.ENGINE_VERSION,
+                         'policy': 'X2_INGEST_TOKEN_REQUIRED', 'board_engine': x2b.ENGINE}
+        try:
+            payload = json.loads(body.decode('utf-8') if isinstance(body, (bytes, bytearray)) else (body or '{}'))
         except Exception as e:
-            msg=f'{type(e).__name__}:{e}'; self.runtime.update(status='ERROR',last_completed_at=self.now().isoformat(),last_error=msg); print('SURVIVAL_V1_ERROR '+msg,flush=True); return {'status':'ERROR','error':msg,'engine':sg.ENGINE_VERSION}
-        finally: self._lock.release()
+            return 400, {'status': 'BAD_JSON', 'error': f'{type(e).__name__}: {e}'}
+        if not isinstance(payload, dict):
+            return 400, {'status': 'BAD_PAYLOAD', 'expected': 'JSON object (X2 scan output)'}
+        if not any(k in payload for k in ('market_mode', 'market_mode_text', 'buy_candidates', 'candidates', 'watch_only')):
+            return 400, {'status': 'BAD_PAYLOAD', 'expected': 'X2 scan JSON (buy_candidates / market_mode)',
+                         'board_untouched': True}
+        try:
+            board = x2b.board_from_scan(payload, received_at=x2b.iso_kst(self.now()))
+        except Exception as e:
+            return 400, {'status': 'BUILD_ERROR', 'error': f'{type(e).__name__}: {e}'}
+        board['client'] = {k: payload.get(k) for k in ('engine_version', 'scan_date', 'slot', 'scanned_at')}
+        try:
+            x2b.save(self.x2_board_file, board)
+        except Exception as e:
+            return 500, {'status': 'STORE_ERROR', 'error': f'{type(e).__name__}: {e}'}
+        self.x2_last_ingest = {'received_at': board.get('received_at'), 'scan_date': board.get('scan_date'),
+                               'slot': board.get('slot'), 'market_mode': (board.get('market_mode') or {}).get('mode'),
+                               'counts': board.get('counts')}
+        res = self.run_once('x2-ingest')
+        print('SURVIVAL_X2_INGEST ' + json.dumps({'scan_date': board.get('scan_date'), 'slot': board.get('slot'),
+                                                  'mode': (board.get('market_mode') or {}).get('mode'),
+                                                  'counts': board.get('counts'),
+                                                  'guard_counts': (res or {}).get('counts')}, ensure_ascii=False), flush=True)
+        return 200, {'status': 'INGESTED', 'engine': sg.ENGINE_VERSION, 'board_engine': x2b.ENGINE,
+                     'board': {'schema': board.get('schema'), 'scan_date': board.get('scan_date'),
+                               'slot': board.get('slot'), 'received_at': board.get('received_at'),
+                               'market_mode': board.get('market_mode'), 'counts': board.get('counts'),
+                               'risk_per_trade_pct': board.get('risk_per_trade_pct'),
+                               'rows': board.get('rows'), 'dropped': board.get('dropped'),
+                               'rules': board.get('rules')},
+                     'guard': res}
+
+    def run_once(self, reason='interval'):
+        if not self.enabled:
+            return {'status': 'DISABLED', 'engine': sg.ENGINE_VERSION}
+        if not self._lock.acquire(blocking=False):
+            return {'status': 'BUSY', 'engine': sg.ENGINE_VERSION}
+        try:
+            ph = self.phase()
+            self.runtime.update(status='RUNNING', last_started_at=self.now().isoformat(), last_phase=ph, last_error=None)
+            payload, source, x2meta, risk, mm = self.board_payload()
+            cfg = self.cfg
+            if risk:
+                cfg = copy.copy(self.cfg)
+                cfg.max_risk_per_trade_pct = float(risk)
+            account, ast, amode, raw_ast = sg.load_account_or_virtual(self.account_file, cfg)
+            res = sg.evaluate_payload(payload, account, ast, cfg, amode)
+            principles = list(res.get('principles') or [])
+            for p in (['X2_SCAN_LANE_ACTIVE'] if source.startswith('X2') else []) + (['X2_DANGER_NO_BUY'] if (mm or {}).get('mode') == 'DANGER' else []):
+                if p not in principles:
+                    principles.insert(0, p)
+            res.update({'principles': principles, 'status': 'READY', 'phase': ph, 'source_file': source,
+                        'board_source': source, 'x2_board': x2meta, 'market_mode': mm,
+                        'generated_at': self.now().isoformat(), 'bridge': self.VERSION,
+                        'account_mode': amode, 'account_raw_status': raw_ast})
+            self.write(res)
+            self.runtime.update(status='READY', last_completed_at=self.now().isoformat())
+            top = [{'symbol': x.get('symbol'), 'name': x.get('name'), 'upstream': x.get('upstream_state'),
+                    'final': x.get('final_action')} for x in res.get('candidate_decisions', [])[:5]]
+            print('SURVIVAL_V1_RESULT ' + json.dumps({'phase': ph, 'account': ast, 'account_mode': amode,
+                                                      'source': source, 'mode': (mm or {}).get('mode'),
+                                                      'risk_pct': (cfg.max_risk_per_trade_pct),
+                                                      'counts': res.get('counts'), 'top': top}, ensure_ascii=False), flush=True)
+            return res
+        except Exception as e:
+            msg = f'{type(e).__name__}:{e}'
+            self.runtime.update(status='ERROR', last_completed_at=self.now().isoformat(), last_error=msg)
+            print('SURVIVAL_V1_ERROR ' + msg, flush=True)
+            return {'status': 'ERROR', 'error': msg, 'engine': sg.ENGINE_VERSION}
+        finally:
+            self._lock.release()
+
     def latest(self):
-        x=self.read(self.latest_file)
-        if not x: x=self.run_once('latest-miss')
-        x['bridge_runtime']=dict(self.runtime); return x
+        x = self.read(self.latest_file)
+        if not x:
+            x = self.run_once('latest-miss')
+        x['bridge_runtime'] = dict(self.runtime)
+        return x
+
     def health(self):
-        _,ast,amode,raw_ast=sg.load_account_or_virtual(self.account_file,self.cfg); return {'ok':self.runtime.get('status')!='ERROR','status':self.runtime.get('status'),'engine':sg.ENGINE_VERSION,'bridge':self.VERSION,'enabled':self.enabled,'interval_seconds':self.interval,'phase':self.phase(),'account_status':ast,'account_mode':amode,'account_raw_status':raw_ast,'virtual_account':{'enabled':bool(self.cfg.virtual_account_enabled),'equity_krw':self.cfg.virtual_equity_krw,'open_positions':self.cfg.virtual_open_positions,'add_on_forbidden':bool(self.cfg.add_on_forbidden),'max_positions':self.cfg.max_positions,'risk_per_trade_pct':self.cfg.max_risk_per_trade_pct},'board_present':Path(self.board_file).exists(),'confirm_present':Path(self.confirm_file).exists(),'runtime':dict(self.runtime),'policy':'UPSTREAM_BUY_REQUIRED__SURVIVAL_GATE__VIRTUAL_ACCOUNT_FALLBACK__ADD_ON_FORBIDDEN'}
-    def handle_get(self,raw_path)->Optional[Tuple[int,Dict[str,Any]]]:
+        _, ast, amode, raw_ast = sg.load_account_or_virtual(self.account_file, self.cfg)
+        return {'ok': self.runtime.get('status') != 'ERROR', 'status': self.runtime.get('status'),
+                'engine': sg.ENGINE_VERSION, 'bridge': self.VERSION, 'enabled': self.enabled,
+                'interval_seconds': self.interval, 'phase': self.phase(),
+                'account_status': ast, 'account_mode': amode, 'account_raw_status': raw_ast,
+                'virtual_account': {'enabled': bool(self.cfg.virtual_account_enabled),
+                                    'equity_krw': self.cfg.virtual_equity_krw,
+                                    'open_positions': self.cfg.virtual_open_positions,
+                                    'add_on_forbidden': bool(self.cfg.add_on_forbidden),
+                                    'max_positions': self.cfg.max_positions,
+                                    'risk_per_trade_pct': self.cfg.max_risk_per_trade_pct},
+                'board_present': Path(self.board_file).exists(), 'confirm_present': Path(self.confirm_file).exists(),
+                'board_source': self.active_source(),
+                'x2_board': self.x2_status(),
+                'runtime': dict(self.runtime),
+                'policy': 'UPSTREAM_BUY_REQUIRED__SURVIVAL_GATE__X2_BOARD_LANE__VIRTUAL_ACCOUNT_FALLBACK__ADD_ON_FORBIDDEN'}
+
+    def handle_get(self, raw_path) -> Optional[Tuple[int, Dict[str, Any]]]:
         from urllib.parse import urlparse
-        path=urlparse(raw_path).path.rstrip('/'); base='/api/context/survival-v1'
-        if not path.startswith(base): return None
-        if path.endswith('/health'): return 200,self.health()
-        if path.endswith('/run'): return 200,self.run_once('http-get')
-        if path.endswith('/latest') or path==base: return 200,self.latest()
-        return 404,{'status':'NOT_FOUND','path':path}
+        path = urlparse(raw_path).path.rstrip('/')
+        base = '/api/context/survival-v1'
+        if not path.startswith(base):
+            return None
+        if path.endswith('/health'):
+            return 200, self.health()
+        if path.endswith('/run'):
+            return 200, self.run_once('http-get')
+        if path.endswith('/x2-board'):
+            board = x2b.load(self.x2_board_file)
+            return 200, {'status': 'OK' if board else 'NO_X2_BOARD', 'engine': x2b.ENGINE,
+                         'board': board, 'freshness': self.x2_status()}
+        if path.endswith('/latest') or path == base:
+            return 200, self.latest()
+        return 404, {'status': 'NOT_FOUND', 'path': path}
+
+    def handle_post(self, raw_path, handler=None) -> Optional[Tuple[int, Dict[str, Any]]]:
+        from urllib.parse import urlparse
+        path = urlparse(raw_path).path.rstrip('/')
+        base = '/api/context/survival-v1'
+        if not path.startswith(base):
+            return None
+        token = None
+        if handler is not None:
+            try:
+                token = handler.headers.get('X-Survival-Token') or None
+                if not token:
+                    auth = str(handler.headers.get('Authorization') or '')
+                    token = auth.replace('Bearer', '').strip() or None
+            except Exception:
+                token = None
+        if path.endswith('/x2-board'):
+            if handler is None:
+                return 400, {'status': 'BODY_REQUIRED'}
+            try:
+                n = int(handler.headers.get('Content-Length') or 0)
+            except Exception:
+                n = 0
+            if n <= 0:
+                return 400, {'status': 'EMPTY_BODY', 'hint': 'POST X2 scan JSON body'}
+            if n > BODY_MAX_BYTES:
+                # 본문을 비우고 응답해야 클라이언트가 413 을 받는다(파이프가 끊기지 않게).
+                try:
+                    left = min(n, 8 * 1024 * 1024)
+                    while left > 0:
+                        chunk = handler.rfile.read(min(65536, left))
+                        if not chunk:
+                            break
+                        left -= len(chunk)
+                    handler.close_connection = True
+                except Exception:
+                    pass
+                return 413, {'status': 'PAYLOAD_TOO_LARGE', 'max_bytes': BODY_MAX_BYTES, 'board_untouched': True}
+            body = handler.rfile.read(n)
+            return self.ingest(body, token)
+        if path.endswith('/run'):
+            return 200, self.run_once('http-post')
+        return 404, {'status': 'NOT_FOUND', 'path': path}
+
     def loop(self):
         self._stop.wait(self.start_delay)
-        while self.enabled and not self._stop.is_set(): self.run_once('interval'); self._stop.wait(self.interval)
+        while self.enabled and not self._stop.is_set():
+            self.run_once('interval')
+            self._stop.wait(self.interval)
+
     def start(self):
-        if not self.enabled: self.runtime['status']='DISABLED'; return
-        if self._thread and self._thread.is_alive(): return
-        self.runtime['status']='STARTING'; self._thread=threading.Thread(target=self.loop,daemon=True,name='survival-guard-v1'); self._thread.start()
-BRIDGE=SurvivalGuardBridge()
+        if not self.enabled:
+            self.runtime['status'] = 'DISABLED'
+            return
+        if self._thread and self._thread.is_alive():
+            return
+        self.runtime['status'] = 'STARTING'
+        self._thread = threading.Thread(target=self.loop, daemon=True, name='survival-guard-v1')
+        self._thread.start()
+
+
+BRIDGE = SurvivalGuardBridge()
 SURVIVAL_GUARD_V1_HTTP_PY_9F21
 
 COPY <<'SURVIVAL_GUARD_V1_PATCH_PY_9F21' /tmp/apply_survival_guard_v1_patch.py
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""survival_guard 를 웹서비스 핸들러에 연결한다(V1.4: X2 보드 POST 레인 포함)."""
 from pathlib import Path
-p=Path('/app/오백종목_통합엔진_웹서비스_V1_0.py'); s=p.read_text(encoding='utf-8')
+
+p = Path('/app/오백종목_통합엔진_웹서비스_V1_0.py')
+s = p.read_text(encoding='utf-8')
+
+IMPORT_BLOCK = '''
+# SURVIVAL_GUARD_V1_IMPORT
+try:
+    from survival_guard_v1_http_bridge import BRIDGE as SURVIVAL_GUARD_V1_BRIDGE
+except Exception as _sg_import_error:
+    SURVIVAL_GUARD_V1_BRIDGE=None
+    print(f"SURVIVAL_GUARD_V1_IMPORT_ERROR {type(_sg_import_error).__name__}: {_sg_import_error}",flush=True)
+
+'''
 if 'SURVIVAL_GUARD_V1_IMPORT' not in s:
-    a='\nclass Handler(BaseHTTPRequestHandler):\n'
-    if a not in s: raise SystemExit('SURVIVAL_PATCH_FAIL_HANDLER')
-    b='''\n# SURVIVAL_GUARD_V1_IMPORT\ntry:\n    from survival_guard_v1_http_bridge import BRIDGE as SURVIVAL_GUARD_V1_BRIDGE\nexcept Exception as _sg_import_error:\n    SURVIVAL_GUARD_V1_BRIDGE=None\n    print(f"SURVIVAL_GUARD_V1_IMPORT_ERROR {type(_sg_import_error).__name__}: {_sg_import_error}",flush=True)\n\n'''; s=s.replace(a,'\n'+b+'class Handler(BaseHTTPRequestHandler):\n',1)
+    a = '\nclass Handler(BaseHTTPRequestHandler):\n'
+    if a not in s:
+        raise SystemExit('SURVIVAL_PATCH_FAIL_HANDLER')
+    s = s.replace(a, '\n' + IMPORT_BLOCK + 'class Handler(BaseHTTPRequestHandler):\n', 1)
+
+GET_ROUTE = '''        # SURVIVAL_GUARD_V1_GET_ROUTE
+        if SURVIVAL_GUARD_V1_BRIDGE is not None and path.startswith("/api/context/survival-v1"):
+            try:
+                _sg=SURVIVAL_GUARD_V1_BRIDGE.handle_get(self.path)
+                if _sg is not None:return self._json(_sg[0],_sg[1])
+            except Exception as _sg_route_error:
+                return self._json(500,{"status":"ERROR","error":f"SURVIVAL_GUARD_V1: {type(_sg_route_error).__name__}: {_sg_route_error}"})
+'''
 if 'SURVIVAL_GUARD_V1_GET_ROUTE' not in s:
-    a='        # EOD_NEXTDAY_V4_GET_ROUTE_V1\n'
-    if a not in s: a='        # FULLMARKET_V3_GET_ROUTE_V1\n'
-    if a not in s: raise SystemExit('SURVIVAL_PATCH_FAIL_GET')
-    b='''        # SURVIVAL_GUARD_V1_GET_ROUTE\n        if SURVIVAL_GUARD_V1_BRIDGE is not None and path.startswith("/api/context/survival-v1"):\n            try:\n                _sg=SURVIVAL_GUARD_V1_BRIDGE.handle_get(self.path)\n                if _sg is not None:return self._json(_sg[0],_sg[1])\n            except Exception as _sg_route_error:\n                return self._json(500,{"status":"ERROR","error":f"SURVIVAL_GUARD_V1: {type(_sg_route_error).__name__}: {_sg_route_error}"})\n'''; s=s.replace(a,b+a,1)
+    a = '        # EOD_NEXTDAY_V4_GET_ROUTE_V1\n'
+    if a not in s:
+        a = '        # FULLMARKET_V3_GET_ROUTE_V1\n'
+    if a not in s:
+        raise SystemExit('SURVIVAL_PATCH_FAIL_GET')
+    s = s.replace(a, GET_ROUTE + a, 1)
+
+POST_ROUTE = '''        # SURVIVAL_GUARD_V1_POST_ROUTE
+        if SURVIVAL_GUARD_V1_BRIDGE is not None and path.startswith("/api/context/survival-v1"):
+            try:
+                _sgp=SURVIVAL_GUARD_V1_BRIDGE.handle_post(self.path,self)
+                if _sgp is not None:return self._json(_sgp[0],_sgp[1])
+            except Exception as _sgp_route_error:
+                return self._json(500,{"status":"ERROR","error":f"SURVIVAL_GUARD_V1_POST: {type(_sgp_route_error).__name__}: {_sgp_route_error}"})
+'''
+if 'SURVIVAL_GUARD_V1_POST_ROUTE' not in s:
+    a = '        # EOD_NEXTDAY_V4_POST_ROUTE_V1\n'
+    if a not in s:
+        raise SystemExit('SURVIVAL_PATCH_FAIL_POST')
+    s = s.replace(a, POST_ROUTE + a, 1)
+
+START_BLOCK = '''    # SURVIVAL_GUARD_V1_START
+    if SURVIVAL_GUARD_V1_BRIDGE is not None:
+        try:
+            SURVIVAL_GUARD_V1_BRIDGE.start();print("SURVIVAL_GUARD_V1_STARTED",flush=True)
+        except Exception as _sg_start_error:
+            print(f"SURVIVAL_GUARD_V1_START_ERROR {type(_sg_start_error).__name__}: {_sg_start_error}",flush=True)
+'''
 if 'SURVIVAL_GUARD_V1_START' not in s:
-    a='    # EOD_NEXTDAY_V4_START_V1\n'
-    if a not in s: a='    # FULLMARKET_V3_START_V1\n'
-    if a not in s: raise SystemExit('SURVIVAL_PATCH_FAIL_START')
-    b='''    # SURVIVAL_GUARD_V1_START\n    if SURVIVAL_GUARD_V1_BRIDGE is not None:\n        try:\n            SURVIVAL_GUARD_V1_BRIDGE.start();print("SURVIVAL_GUARD_V1_STARTED",flush=True)\n        except Exception as _sg_start_error:\n            print(f"SURVIVAL_GUARD_V1_START_ERROR {type(_sg_start_error).__name__}: {_sg_start_error}",flush=True)\n'''; s=s.replace(a,b+a,1)
-p.write_text(s,encoding='utf-8'); print('SURVIVAL_GUARD_V1_PATCH_PASS')
+    a = '    # EOD_NEXTDAY_V4_START_V1\n'
+    if a not in s:
+        a = '    # FULLMARKET_V3_START_V1\n'
+    if a not in s:
+        raise SystemExit('SURVIVAL_PATCH_FAIL_START')
+    s = s.replace(a, START_BLOCK + a, 1)
+
+p.write_text(s, encoding='utf-8')
+print('SURVIVAL_GUARD_V1_PATCH_PASS')
 SURVIVAL_GUARD_V1_PATCH_PY_9F21
 
 RUN python -m py_compile \
+      /app/x2_survival_board.py \
       /app/survival_guard_v1.py \
       /app/survival_guard_v1_http_bridge.py \
       /tmp/apply_survival_guard_v1_patch.py \
  && cd /app \
+ && python x2_survival_board.py > /tmp/x2_board_selftest.json \
+ && cat /tmp/x2_board_selftest.json \
  && python survival_guard_v1.py \
  && python /tmp/apply_survival_guard_v1_patch.py \
  && python -m py_compile /app/오백종목_통합엔진_웹서비스_V1_0.py \
@@ -29908,6 +30623,7 @@ s=Path('/app/오백종목_통합엔진_웹서비스_V1_0.py').read_text(encoding
 for mark in [
     '# SURVIVAL_GUARD_V1_IMPORT',
     '# SURVIVAL_GUARD_V1_GET_ROUTE',
+    '# SURVIVAL_GUARD_V1_POST_ROUTE',
     '# SURVIVAL_GUARD_V1_START',
 ]:
     assert s.count(mark) == 1, (mark, s.count(mark))
