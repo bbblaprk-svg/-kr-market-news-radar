@@ -29533,7 +29533,7 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any, Mapping
 
-ENGINE_VERSION="SURVIVAL_GUARD_V1_2_REVERSE_VALIDATED"
+ENGINE_VERSION="SURVIVAL_GUARD_V1_3_VIRTUAL_ACCOUNT"
 BUY={'BUY','ENTRY_CORE'}
 ARMED={'BUY_ARMED','PRIMARY_SELECTED','PRIMARY_RESERVE','HYBRID_PRIME','HYBRID_ARMED','PRE_EXPLOSION_ARMED','ACTION','TRIGGER','EARLY_TRIGGER','SHOCK_TRIGGER','V_TURN_TRIGGER'}
 NO_CHASE={'NO_CHASE','WAIT_POOR_RR'}
@@ -29555,6 +29555,28 @@ class Config:
     max_stop_pct: float=8.0
     tp1_r: float=2.0
     tp2_r: float=3.0
+    # 가상계좌 모드: KIS 계좌 데이터가 없어도 규칙(추격 금지·물타기 금지·3종목·1회 위험 1%)을 적용한다.
+    virtual_account_enabled: bool=True
+    virtual_equity_krw: float=10_000_000.0
+    virtual_cash_krw: float=0.0
+    virtual_market_value_krw: float=0.0
+    virtual_open_positions: int=0
+    add_on_forbidden: bool=True
+
+    def __post_init__(self):
+        # 환경변수로 기본값을 조정한다. 값이 없으면 위 기본값을 그대로 쓴다.
+        v=b(os.getenv('SURVIVAL_VIRTUAL_ACCOUNT_ENABLED'), self.virtual_account_enabled)
+        self.virtual_account_enabled=bool(v)
+        eq=f(os.getenv('SURVIVAL_VIRTUAL_EQUITY'), self.virtual_equity_krw)
+        if math.isfinite(eq) and eq>0: self.virtual_equity_krw=float(eq)
+        ck=f(os.getenv('SURVIVAL_VIRTUAL_CASH'), self.virtual_cash_krw)
+        if math.isfinite(ck) and ck>=0: self.virtual_cash_krw=float(ck)
+        mv=f(os.getenv('SURVIVAL_VIRTUAL_MARKET_VALUE'), self.virtual_market_value_krw)
+        if math.isfinite(mv) and mv>=0: self.virtual_market_value_krw=float(mv)
+        op=f(os.getenv('SURVIVAL_VIRTUAL_OPEN_POSITIONS'), self.virtual_open_positions)
+        if math.isfinite(op) and op>=0: self.virtual_open_positions=int(op)
+        if os.getenv('SURVIVAL_ADD_ON_FORBIDDEN','')!='':
+            self.add_on_forbidden=bool(b(os.getenv('SURVIVAL_ADD_ON_FORBIDDEN'), self.add_on_forbidden))
 
 def f(v, default=math.nan):
     try:
@@ -29610,7 +29632,27 @@ def load_account(path):
     if any(k not in d for k in ('equity','cash','total_market_value','open_positions')): return None,'ACCOUNT_DATA_MISSING'
     a={'equity':f(d['equity'],0),'cash':f(d['cash'],0),'total_market_value':f(d['total_market_value'],0),'open_positions':int(f(d['open_positions'],0)),'margin_debt':f(d.get('margin_debt'),0),'positions':d.get('positions') if isinstance(d.get('positions'),list) else []}
     if a['equity']<=0: return None,'ACCOUNT_EQUITY_INVALID'
+    a['virtual']=False
     return a,'READY'
+
+def virtual_account(cfg):
+    """계좌 데이터가 없을 때 쓰는 가상계좌. 보유 없음 · 현금 100%에서 출발한다."""
+    eq=max(1.0,float(cfg.virtual_equity_krw))
+    mv=min(eq,max(0.0,float(cfg.virtual_market_value_krw)))
+    cash=float(cfg.virtual_cash_krw) if float(cfg.virtual_cash_krw)>0 else max(0.0,eq-mv)
+    cash=min(cash,eq)
+    return {'equity':eq,'cash':cash,'total_market_value':mv,
+            'open_positions':max(0,int(cfg.virtual_open_positions)),
+            'margin_debt':0.0,'positions':[],'virtual':True}
+
+def load_account_or_virtual(path,cfg):
+    """실계좌 → 없으면 가상계좌 → 그것도 비활성이면 None.
+    반환: (account, status, mode, raw_status)"""
+    acc,status=load_account(path)
+    if acc is not None: return acc,'READY','REAL',status
+    if cfg.virtual_account_enabled:
+        return virtual_account(cfg),'VIRTUAL','VIRTUAL',status
+    return None,status,'NONE',status
 
 def upstream_gate(s):
     if s in BUY: return 'BUY_READY','UPSTREAM_BUY_CONFIRMED'
@@ -29634,7 +29676,8 @@ def nums(row):
 
 def evaluate_candidate(row,account,cfg):
     n=nums(row); us=state(row); gate,reason=upstream_gate(us)
-    out={'symbol':code(first(row,'code','symbol','ticker')),'name':str(first(row,'name','stock_name') or ''),'upstream_state':us,'upstream_gate':gate,'rank':n['rank']}
+    mode='VIRTUAL' if (account or {}).get('virtual') else ('REAL' if account else 'NONE')
+    out={'symbol':code(first(row,'code','symbol','ticker')),'name':str(first(row,'name','stock_name') or ''),'upstream_state':us,'upstream_gate':gate,'rank':n['rank'],'account_mode':mode}
     if gate=='PENDING': return {**out,'final_action':'DATA_PENDING','reason':reason}
     if gate=='BLOCK': return {**out,'final_action':'BLOCK_BUY','reason':reason}
     if gate=='NO_CHASE': return {**out,'final_action':'WAIT_PULLBACK','reason':reason}
@@ -29648,6 +29691,8 @@ def evaluate_candidate(row,account,cfg):
         return {**out,'final_action':'WAIT_STOP_DATA','reason':'STRUCTURAL_STOP_REQUIRED'}
     stop=n['stop']; stop_pct=100*(n['price']-stop)/n['price']
     veto=[]; chase=[]; exposure=100*account['total_market_value']/account['equity']; cashpct=100*account['cash']/account['equity']
+    held={code(first(p,'symbol','code','ticker')) for p in (account.get('positions') or []) if isinstance(p,Mapping)}
+    if cfg.add_on_forbidden and out['symbol'] in held: veto.append('ADD_ON_FORBIDDEN')
     if account['margin_debt']>0: veto.append('MARGIN_DEBT_PRESENT')
     if b(first(row,'is_leveraged_product','leveraged')): veto.append('LEVERAGED_PRODUCT_BLOCKED')
     if account['open_positions']>=cfg.max_positions: veto.append('MAX_POSITIONS_REACHED')
@@ -29679,9 +29724,11 @@ def evaluate_positions(account,cfg):
         out.append({'symbol':sym,'final_action':action,'pnl_pct':round(pnl,2),'current_r':round(rr,2)})
     return out
 
-def evaluate_payload(obj,account,account_status='READY',cfg=None):
+def evaluate_payload(obj,account,account_status='READY',cfg=None,account_mode=None):
     cfg=cfg or Config(); decisions=[evaluate_candidate(x,account,cfg) for x in extract_candidates(obj)]
     buys=sorted([x for x in decisions if x.get('final_action')=='BUY'],key=lambda x:x.get('rank',0),reverse=True)
+    if account_mode is None:
+        account_mode='VIRTUAL' if (account or {}).get('virtual') else ('REAL' if account else 'NONE')
 
     if account is None:
         available_slots=0; capital_room=0.0
@@ -29695,6 +29742,8 @@ def evaluate_payload(obj,account,account_status='READY',cfg=None):
     approved=set()
     for x in buys:
         sym=x.get('symbol')
+        if cfg.add_on_forbidden and sym in approved:
+            x['final_action']='BLOCK_BUY'; x['reason']='ADD_ON_FORBIDDEN'; continue
         if available_slots<=0:
             x['final_action']='WAIT'; x['reason']='MAX_PORTFOLIO_SLOTS_LIMIT'; continue
         requested=max(0.0,float(x.get('max_position_pct_by_risk') or 0))
@@ -29706,7 +29755,12 @@ def evaluate_payload(obj,account,account_status='READY',cfg=None):
 
     counts={}
     for x in decisions: counts[x['final_action']]=counts.get(x['final_action'],0)+1
-    return {'engine_version':ENGINE_VERSION,'account_status':account_status,'config':asdict(cfg),'counts':counts,'candidate_decisions':decisions,'position_decisions':evaluate_positions(account,cfg),'remaining_slots_after_plan':available_slots,'remaining_capital_room_pct_after_plan':round(capital_room,2),'principles':['NO_UPSTREAM_BUY_NO_FINAL_BUY','NO_MARGIN_DEFAULT','NO_CHASE','RISK_PER_TRADE_1PCT','MAX_3_POSITIONS_TOTAL','COMBINED_EXPOSURE_CAP','PREDEFINED_STOP','2R_3R_TRAIL']}
+    principles=['NO_UPSTREAM_BUY_NO_FINAL_BUY','NO_MARGIN_DEFAULT','NO_CHASE','RISK_PER_TRADE_1PCT','MAX_3_POSITIONS_TOTAL','COMBINED_EXPOSURE_CAP','PREDEFINED_STOP','2R_3R_TRAIL','ADD_ON_FORBIDDEN','NO_REPEAT_ENTRY_SAME_SYMBOL']
+    if account_mode=='VIRTUAL': principles.insert(0,'VIRTUAL_ACCOUNT_FALLBACK')
+    res={'engine_version':ENGINE_VERSION,'account_status':account_status,'account_mode':account_mode,'config':asdict(cfg),'counts':counts,'candidate_decisions':decisions,'position_decisions':evaluate_positions(account,cfg),'remaining_slots_after_plan':available_slots,'remaining_capital_room_pct_after_plan':round(capital_room,2),'principles':principles}
+    if account_mode=='VIRTUAL' and account:
+        res['virtual_account']={'equity_krw':round(float(account['equity']),2),'cash_krw':round(float(account['cash']),2),'market_value_krw':round(float(account['total_market_value']),2),'open_positions':int(account['open_positions']),'assumption':'ACCOUNT_DATA_ABSENT__DEFAULT_EQUITY'}
+    return res
 
 def selftest():
     c=Config(); a={'equity':100000000,'cash':70000000,'total_market_value':30000000,'open_positions':1,'margin_debt':0,'positions':[]}; q={'code':'111111','name':'A','final_state':'BUY','fusion_rank':99,'last_price':10000,'mvwap100':9900,'atr14':300,'rsi14':60,'day_change_pct':2,'stop_price':9500}
@@ -29717,7 +29771,43 @@ def selftest():
     assert evaluate_candidate(q,None,c)['final_action']=='WAIT_ACCOUNT_DATA'
     q_no_stop=dict(q); q_no_stop.pop('stop_price',None)
     assert evaluate_candidate(q_no_stop,a,c)['final_action']=='WAIT_STOP_DATA'
-    return {'engine':ENGINE_VERSION,'status':'PASS'}
+
+    # ── 가상계좌 모드 (KIS 계좌 데이터 없음) ──────────────────────────
+    vc=Config(); vc.virtual_account_enabled=True; vc.virtual_equity_krw=10000000; vc.virtual_cash_krw=0; vc.virtual_market_value_krw=0; vc.virtual_open_positions=0
+    acc,status,mode,raw=load_account_or_virtual('/nonexistent/account.json',vc)
+    assert acc is not None and status=='VIRTUAL' and mode=='VIRTUAL' and raw=='ACCOUNT_DATA_MISSING', (status,mode,raw)
+    assert abs(acc['equity']-10000000)<1e-6 and abs(acc['cash']-10000000)<1e-6 and acc['open_positions']==0
+    # 정상 후보: 가상계좌에서 1회 위험 1% 비중이 계산되고 BUY 승인
+    r=evaluate_payload({'candidates':[q]},acc,status,vc,mode)
+    d=r['candidate_decisions'][0]
+    assert d['final_action']=='BUY' and d.get('approved_position_pct',0)>0, d
+    assert r['account_mode']=='VIRTUAL' and r['virtual_account']['equity_krw']==10000000
+    assert d['stop_pct']==5.0 and abs(d['max_position_pct_by_risk']-20.0)<0.01
+    # 추격 금지: 당일 +8.5%·RSI 80 → WAIT_PULLBACK (가상계좌에서도 작동)
+    r2=evaluate_payload({'candidates':[dict(q,last_price=11000,mvwap100=10000,stop_price=10450,rsi14=80,day_change_pct=8.5)]},acc,status,vc,mode)
+    assert r2['candidate_decisions'][0]['final_action']=='WAIT_PULLBACK'
+    # 물타기 금지: 같은 종목이 두 번 들어오면 두 번째는 ADD_ON_FORBIDDEN
+    a3=dict(q,fusion_rank=98); a4=dict(q,fusion_rank=97)
+    r3=evaluate_payload({'candidates':[q,a3,a4]},acc,status,vc,mode)
+    acts=[x['final_action'] for x in r3['candidate_decisions']]
+    assert acts.count('BUY')==1 and 'BLOCK_BUY' in acts, acts
+    assert any(x.get('reason')=='ADD_ON_FORBIDDEN' for x in r3['candidate_decisions']), acts
+    # 동시 3종목 상한: 서로 다른 좋은 후보 4개 → BUY 3 + WAIT 1
+    qs=[dict(q,code=f'22222{i}',fusion_rank=90-i) for i in range(4)]
+    r4=evaluate_payload({'candidates':qs},acc,status,vc,mode)
+    acts4=[x['final_action'] for x in r4['candidate_decisions']]
+    assert acts4.count('BUY')==3, acts4
+    assert any(x.get('reason')=='MAX_PORTFOLIO_SLOTS_LIMIT' for x in r4['candidate_decisions']), acts4
+    # 보유 종목이면 추가 매수 금지
+    held=dict(acc); held['positions']=[{'symbol':'111111','entry_price':10000,'price':10100,'stop_price':9500,'position_value':1000000}]; held['open_positions']=1
+    assert evaluate_candidate(q,held,vc)['final_action']=='BLOCK_BUY'
+    assert 'ADD_ON_FORBIDDEN' in evaluate_candidate(q,held,vc)['vetoes']
+    # 가상계좌 비활성화 시에는 기존처럼 WAIT_ACCOUNT_DATA
+    off=Config(); off.virtual_account_enabled=False
+    acc2,status2,mode2,_=load_account_or_virtual('/nonexistent/account.json',off)
+    assert acc2 is None and mode2=='NONE'
+    assert evaluate_candidate(q,acc2,off)['final_action']=='WAIT_ACCOUNT_DATA'
+    return {'engine':ENGINE_VERSION,'status':'PASS','virtual_mode':'PASS','checks':18}
 
 if __name__=='__main__': print(json.dumps(selftest(),ensure_ascii=False,indent=2))
 SURVIVAL_GUARD_V1_PY_9F21
@@ -29737,6 +29827,7 @@ class SurvivalGuardBridge:
     def __init__(self):
         self.enabled=os.getenv('SURVIVAL_GUARD_V1_ENABLED','true').lower() in {'1','true','yes','on'}; self.interval=max(60,int(os.getenv('SURVIVAL_GUARD_V1_INTERVAL_SECONDS','120'))); self.start_delay=max(15,int(os.getenv('SURVIVAL_GUARD_V1_START_DELAY_SECONDS','75')))
         self.board_file=os.getenv('V4_BOARD_FILE','/data/eod_nextday_board.json'); self.confirm_file=os.getenv('V4_CONFIRM_OUTPUT','/data/results/fullmarket_v4_nextday_confirm.json'); self.account_file=os.getenv('SURVIVAL_ACCOUNT_FILE','/data/survival_account.json'); self.latest_file=os.getenv('SURVIVAL_GUARD_V1_LATEST_FILE','/data/results/survival_guard_v1_latest.json')
+        self.cfg=sg.Config()
         self.runtime={'status':'INIT','last_started_at':None,'last_completed_at':None,'last_error':None,'last_phase':None}; self._lock=threading.Lock(); self._thread=None; self._stop=threading.Event()
     def now(self): return datetime.now(KST)
     def phase(self):
@@ -29753,8 +29844,8 @@ class SurvivalGuardBridge:
         if not self.enabled: return {'status':'DISABLED','engine':sg.ENGINE_VERSION}
         if not self._lock.acquire(blocking=False): return {'status':'BUSY','engine':sg.ENGINE_VERSION}
         try:
-            ph=self.phase(); self.runtime.update(status='RUNNING',last_started_at=self.now().isoformat(),last_phase=ph,last_error=None); source=self.confirm_file if ph=='NEXTDAY_CONFIRM' else self.board_file; obj=self.read(source); account,ast=sg.load_account(self.account_file); res=sg.evaluate_payload(obj,account,ast); res.update({'status':'READY','phase':ph,'source_file':source,'generated_at':self.now().isoformat(),'bridge':self.VERSION}); self.write(res); self.runtime.update(status='READY',last_completed_at=self.now().isoformat())
-            top=[{'symbol':x.get('symbol'),'name':x.get('name'),'upstream':x.get('upstream_state'),'final':x.get('final_action')} for x in res.get('candidate_decisions',[])[:5]]; print('SURVIVAL_V1_RESULT '+json.dumps({'phase':ph,'account':ast,'counts':res.get('counts'),'top':top},ensure_ascii=False),flush=True); return res
+            ph=self.phase(); self.runtime.update(status='RUNNING',last_started_at=self.now().isoformat(),last_phase=ph,last_error=None); source=self.confirm_file if ph=='NEXTDAY_CONFIRM' else self.board_file; obj=self.read(source); account,ast,amode,raw_ast=sg.load_account_or_virtual(self.account_file,self.cfg); res=sg.evaluate_payload(obj,account,ast,self.cfg,amode); res.update({'status':'READY','phase':ph,'source_file':source,'generated_at':self.now().isoformat(),'bridge':self.VERSION,'account_mode':amode,'account_raw_status':raw_ast}); self.write(res); self.runtime.update(status='READY',last_completed_at=self.now().isoformat())
+            top=[{'symbol':x.get('symbol'),'name':x.get('name'),'upstream':x.get('upstream_state'),'final':x.get('final_action')} for x in res.get('candidate_decisions',[])[:5]]; print('SURVIVAL_V1_RESULT '+json.dumps({'phase':ph,'account':ast,'account_mode':amode,'counts':res.get('counts'),'top':top},ensure_ascii=False),flush=True); return res
         except Exception as e:
             msg=f'{type(e).__name__}:{e}'; self.runtime.update(status='ERROR',last_completed_at=self.now().isoformat(),last_error=msg); print('SURVIVAL_V1_ERROR '+msg,flush=True); return {'status':'ERROR','error':msg,'engine':sg.ENGINE_VERSION}
         finally: self._lock.release()
@@ -29763,7 +29854,7 @@ class SurvivalGuardBridge:
         if not x: x=self.run_once('latest-miss')
         x['bridge_runtime']=dict(self.runtime); return x
     def health(self):
-        _,ast=sg.load_account(self.account_file); return {'ok':self.runtime.get('status')!='ERROR','status':self.runtime.get('status'),'engine':sg.ENGINE_VERSION,'bridge':self.VERSION,'enabled':self.enabled,'interval_seconds':self.interval,'phase':self.phase(),'account_status':ast,'board_present':Path(self.board_file).exists(),'confirm_present':Path(self.confirm_file).exists(),'runtime':dict(self.runtime),'policy':'UPSTREAM_BUY_REQUIRED__SURVIVAL_GATE__NO_ACCOUNT_NO_BUY'}
+        _,ast,amode,raw_ast=sg.load_account_or_virtual(self.account_file,self.cfg); return {'ok':self.runtime.get('status')!='ERROR','status':self.runtime.get('status'),'engine':sg.ENGINE_VERSION,'bridge':self.VERSION,'enabled':self.enabled,'interval_seconds':self.interval,'phase':self.phase(),'account_status':ast,'account_mode':amode,'account_raw_status':raw_ast,'virtual_account':{'enabled':bool(self.cfg.virtual_account_enabled),'equity_krw':self.cfg.virtual_equity_krw,'open_positions':self.cfg.virtual_open_positions,'add_on_forbidden':bool(self.cfg.add_on_forbidden),'max_positions':self.cfg.max_positions,'risk_per_trade_pct':self.cfg.max_risk_per_trade_pct},'board_present':Path(self.board_file).exists(),'confirm_present':Path(self.confirm_file).exists(),'runtime':dict(self.runtime),'policy':'UPSTREAM_BUY_REQUIRED__SURVIVAL_GATE__VIRTUAL_ACCOUNT_FALLBACK__ADD_ON_FORBIDDEN'}
     def handle_get(self,raw_path)->Optional[Tuple[int,Dict[str,Any]]]:
         from urllib.parse import urlparse
         path=urlparse(raw_path).path.rstrip('/'); base='/api/context/survival-v1'
