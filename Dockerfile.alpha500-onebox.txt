@@ -32595,6 +32595,8 @@ RUN python -m py_compile /tmp/apply_nxt_v522_runtime_correction.py /tmp/nxt_v522
 
 # CRITICAL_STATE_PERSISTENCE_V1_BUILD_MARKER
 # OPERATIONS_PROJECTION_V1: additive same-service dashboard; all earlier collector layers unchanged.
+# R12: cap glibc malloc arenas for the 0.5 vCPU / 512MB instance (many threads + pandas churn).
+ENV MALLOC_ARENA_MAX=2
 COPY operations /app/operations
 # R11: the engine module is passed too, so the KRX holiday calendar patch lands
 # in market_session_now() at build time (one patch point, no runtime monkeypatch).
