@@ -15,6 +15,8 @@ try:
     from .ls_token_refresh_r10 import install as _ls_token_refresh_install, selftest as _ls_token_refresh_selftest
     from .runtime_slim_r11 import apply as _runtime_slim_apply, selftest as _runtime_slim_selftest
     from .krx_session_calendar_r11 import apply as _krx_session_calendar_apply, selftest as _krx_session_calendar_selftest
+    from .runtime_memguard_r12 import apply as _memguard_apply, selftest as _memguard_selftest
+    from .volume_bridge_memcap_r12 import apply as _volume_memcap_apply, selftest as _volume_memcap_selftest
 except ImportError:
     from apply_limit_attack_live_v1 import patch_all as _limit_attack_patch_all
     from apply_runtime_resource_guard_r2 import patch_all as _runtime_resource_guard_patch_all
@@ -25,6 +27,8 @@ except ImportError:
     from ls_token_refresh_r10 import install as _ls_token_refresh_install, selftest as _ls_token_refresh_selftest
     from runtime_slim_r11 import apply as _runtime_slim_apply, selftest as _runtime_slim_selftest
     from krx_session_calendar_r11 import apply as _krx_session_calendar_apply, selftest as _krx_session_calendar_selftest
+    from runtime_memguard_r12 import apply as _memguard_apply, selftest as _memguard_selftest
+    from volume_bridge_memcap_r12 import apply as _volume_memcap_apply, selftest as _volume_memcap_selftest
 
 MARK='OPERATIONS_PROJECTION_V1'
 SYNC_MARK='US_PRE_NXT_SYNC_V1_HOOK'
@@ -228,6 +232,13 @@ if __name__=='__main__':
     # R11: read-path memory guard (5s response cache, copy-free live overlay).
     print("RUNTIME_SLIM_R11", _runtime_slim_apply(sys.argv[1]))
     print("RUNTIME_SLIM_R11_SELFTEST", _runtime_slim_selftest(sys.argv[1]))
+
+    # R12: 512MB memory guard (trim arenas + controlled recycle) and volume bridge memory cap.
+    print("RUNTIME_MEMGUARD_R12", _memguard_apply(sys.argv[1]))
+    print("RUNTIME_MEMGUARD_R12_SELFTEST", _memguard_selftest(sys.argv[1]))
+    volume_bridge_path = str(ops_root.parent / "거래량가속_완만상승_LS브리지_V2.py")
+    print("VOLUME_BRIDGE_MEMCAP_R12", _volume_memcap_apply(volume_bridge_path))
+    print("VOLUME_BRIDGE_MEMCAP_R12_SELFTEST", _volume_memcap_selftest(volume_bridge_path))
 
     # R11: exchange-holiday routing for market_session_now() in the engine module.
     engine_path=sys.argv[2] if len(sys.argv) > 2 else str(ops_root.parent / '오백종목_섹터에너지_알파하이킨아시_통합_V1_0.py')
