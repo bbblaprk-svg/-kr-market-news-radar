@@ -358,7 +358,11 @@ def apply(e):
                 snap = _compat_read_snapshot(self)
                 if not isinstance(snap, dict):
                     snap={"lanes":{},"mode":"STARTUP_PENDING_NONBLOCKING","source_errors":[getattr(self,"_nxt_r8_snapshot_reject_reason","SNAPSHOT_UNAVAILABLE")]}
-                return 200,e.clean(project_board(self,e,snap,lane,q,_r8._lane_rows,_r8._session_active))
+                view=project_board(self,e,snap,lane,q,_r8._lane_rows,_r8._session_active)
+                expected=(q.get("pool_revision") or [None])[0]
+                if expected and expected!=view["pool_revision"]:
+                    return 409,{"error":"BOARD_CHANGED_RESTART_AT_ZERO","market":"NXT","lane":lane}
+                return 200,e.clean(view)
             status, payload = base_api(self, raw_path)
             if kind == "status" and isinstance(payload, dict):
                 snap = _compat_read_snapshot(self)

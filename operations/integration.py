@@ -231,13 +231,20 @@ def attach(app):
             limit=max(1,min(500,int((q.get('limit') or ['100'])[0])))
         except (TypeError,ValueError):return 400,{'error':'INVALID_PAGINATION'}
         rows=raw.get('candidates') or []
+        import hashlib, json
+        revision=hashlib.sha256(json.dumps([raw.get('generated_at'),raw.get('reference_date'),
+            [r.get('code') for r in rows]],separators=(',',':'),default=str).encode('utf-8')).hexdigest()
+        expected=(q.get('pool_revision') or [None])[0]
+        if expected and expected!=revision:
+            return 409,{'error':'BOARD_CHANGED_RESTART_AT_ZERO','market':'KRX'}
         out={k:v for k,v in raw.items() if k not in ('candidates','history_pending_codes','evaluated_codes')}
         out.update(status='REFERENCE_ONLY' if restored else raw['coverage_status'],original_coverage_status=raw['coverage_status'],
                    result_origin='RESTORED_LOCAL_REFERENCE' if restored else 'CURRENT_PROCESS_DAILY_REFERENCE',
                    reference_storage=getattr(ops,'v17_daily_reference_storage','LOCAL_REFERENCE_READ' if retained else 'NO_VERIFIED_REFERENCE'),
                    last_retained_reference=({'generated_at':retained.get('generated_at'),'reference_date':retained.get('reference_date'),'coverage_status':retained.get('coverage_status'),'total':len(retained.get('candidates') or [])} if retained else None),
                    total=len(rows),evaluated_count=len(raw.get('evaluated_codes') or []),
-                   rows=[dict(z,decision='PENDING',entry_eligible=False,price_origin='COMPLETED_DAILY_REFERENCE_ONLY') for z in rows[offset:offset+limit]],offset=offset,limit=limit)
+                   rows=[dict(z,decision='PENDING',entry_eligible=False,price_origin='COMPLETED_DAILY_REFERENCE_ONLY') for z in rows[offset:offset+limit]],offset=offset,limit=limit,
+                   pool_revision=revision,next_offset=offset+limit if offset+limit<len(rows) else None)
         return 200,clean(out)
     ops.api=api_daily_reference
     from .independent_result_hub import install_hub

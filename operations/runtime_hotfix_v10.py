@@ -2273,7 +2273,7 @@ def _research_reason(row,now,e,refresh_seconds=600):
 
 def _install_operations_audit(e):
     """Observation-only diagnostics across all lanes. Never modifies broker data."""
-    import time
+    import hashlib, json, time
     from urllib.parse import urlparse,parse_qs
     original_local=e.Operations.local
     def local_v11(self,name,*args):
@@ -2330,6 +2330,13 @@ def _install_operations_audit(e):
             query=parse_qs(urlparse(raw_path).query)
             market=(query.get("market") or ["KRX"])[0]
             lane=(query.get("lane") or [None])[0]
+            if lane == "LIMIT_ATTACK":
+                # This sidecar owns an independent state file, not candidates SQLite.
+                # Registry reprojection used to overwrite genuine sidecar results with 0.
+                sidecar = payload.get("limit_attack") or {}
+                payload["status"] = payload.get("board_status") or sidecar.get("status") or "PENDING"
+                payload["producer_scope"] = "KRX_LIMIT_ATTACK_SIDECAR"
+                return status,payload
             try:
                 requested_limit=max(20,min(300,int((query.get("limit") or ["80"])[0])))
                 requested_offset=max(0,int((query.get("offset") or ["0"])[0]))
@@ -2342,11 +2349,12 @@ def _install_operations_audit(e):
             from collections import Counter
             from bisect import insort
             focus=[]; monitor=[]; research=[]; counts=Counter(); evaluated=0
+            digest=hashlib.sha256()
             page_cap=min(10000,requested_offset+requested_limit)
             if requested_offset>=10000:return 400,{"error":"offset must be below 10000"}
             try:
                 registry=_registry_iter(self.store,market,lane)
-                for _,row in registry:
+                for registry_key,row in registry:
                     evaluated+=1
                     _project_pool_row(row, payload, now, e, getattr(self,"candidate_refresh_seconds",600))
                     group=row["candidate_pool_group"]
@@ -2354,7 +2362,9 @@ def _install_operations_audit(e):
                     bucket=focus if group=="FOCUS" else monitor
                     # Unique registry key is implicit in the ranking tuple (lane/code).
                     # Bound retained memory even on the all-market news view.
-                    item=(_registry_rank(row,e),row)
+                    rank=_registry_rank(row,e)
+                    digest.update(json.dumps((registry_key,group,rank),default=str,separators=(',',':')).encode('utf-8')+b'\n')
+                    item=(rank,row)
                     insort(bucket,item,key=lambda z:z[0])
                     if len(bucket)>page_cap:bucket.pop()
                     reason=_research_reason(row,now,e,getattr(self,'candidate_refresh_seconds',600))
@@ -2378,7 +2388,15 @@ def _install_operations_audit(e):
                 mend=max(0,requested_offset+requested_limit-counts["FOCUS"])
                 selected=fpage+mrows[mstart:mend]
             else:selected=chosen[requested_offset:requested_offset+requested_limit]
+            revision=digest.hexdigest()
+            expected=(query.get("pool_revision") or [None])[0]
+            if expected and expected!=revision:
+                return 409,{"error":"BOARD_CHANGED_RESTART_AT_ZERO","market":market,"lane":lane,"view":view}
+            end=requested_offset+len(selected)
             payload.update(rows=selected,total=total,offset=requested_offset,view=view,
+                           limit=requested_limit,page_row_count=len(selected),
+                           pool_revision=revision,board_revision=None,
+                           next_offset=end if end<total else None,
                            focus_total=counts["FOCUS"],monitor_total=counts["MONITOR"],registry_total=evaluated,
                            monitor_rows=mrows[:requested_limit] if view=="focus" else [],
                            research_total=counts['RESEARCH'],research_rows=[z[1] for z in research] if view=='focus' else [],
