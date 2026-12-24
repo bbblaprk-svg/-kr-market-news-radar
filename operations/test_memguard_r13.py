@@ -13,7 +13,8 @@ MODULE_PATH = str(Path(mg.__file__).resolve())
 ENV = {
     "MEMGUARD_SOFT_MB": "300",
     "MEMGUARD_SOFT_CGROUP_MB": "420",
-    "MEMGUARD_HARD_MB": "470",
+    "MEMGUARD_HARD_MB": "420",
+    "MEMGUARD_HARD_CGROUP_MB": "0",
     "MEMGUARD_INTERVAL_SECONDS": "1",
     "MEMGUARD_TRIM_MIN_SECONDS": "5",
     "MEMGUARD_RECYCLE": "false",
@@ -81,7 +82,7 @@ class CgroupParsingTests(unittest.TestCase):
         for key in ("version", "started", "rss_kb", "after_trim_kb", "peak_kb", "trims",
                     "soft_mb", "hard_mb", "recycle_enabled",
                     "cgroup_current_kb", "cgroup_anon_kb", "cgroup_limit_kb", "source",
-                    "soft_cgroup_mb", "interval_seconds"):
+                    "soft_cgroup_mb", "hard_cgroup_mb", "interval_seconds"):
             self.assertIn(key, st)
         self.assertEqual(st["version"], "RUNTIME_MEMGUARD_R13")
 
@@ -125,17 +126,43 @@ class GuardTriggerTests(unittest.TestCase):
             ns["_MEMGUARD_STOP"].set()
             self.assertTrue(ok, "cgroup current >= 420MB should trigger trim")
 
-    def test_hard_recycle_triggers_on_cgroup_current_threshold(self):
+    def test_hard_recycle_triggers_on_anon_threshold(self):
         env = dict(ENV, MEMGUARD_RECYCLE="true")
         with mock.patch.dict(os.environ, env, clear=False):
             rec = mg._RecordingOs(os)
             ns = mg._fresh_ns(MODULE_PATH, os_mod=rec)
-            snap = self._snap(cur_mb=475, anon_mb=260)  # current >= 470MB, anon < 300MB
+            snap = self._snap(cur_mb=480, anon_mb=425)  # anon >= 420MB
             ns["_memguard_snapshot"] = lambda: dict(snap)
             ns["install_memguard"]()
             ok = self._wait_for(lambda: 75 in rec.exit_codes)
             ns["_MEMGUARD_STOP"].set()
-            self.assertTrue(ok, "cgroup current >= 470MB should exit(75) for controlled recycle")
+            self.assertTrue(ok, "anon >= 420MB should exit(75) for controlled recycle")
+
+    def test_page_cache_heavy_current_does_not_recycle(self):
+        # 2026-12-24 live: memory.current ~470-480MB with anon ~250MB + file cache ~210MB.
+        # Reclaimable page cache must not trigger a hard recycle loop.
+        env = dict(ENV, MEMGUARD_RECYCLE="true")
+        with mock.patch.dict(os.environ, env, clear=False):
+            rec = mg._RecordingOs(os)
+            ns = mg._fresh_ns(MODULE_PATH, os_mod=rec)
+            snap = self._snap(cur_mb=490, anon_mb=260)
+            ns["_memguard_snapshot"] = lambda: dict(snap)
+            ns["install_memguard"]()
+            time.sleep(1.3)
+            ns["_MEMGUARD_STOP"].set()
+            self.assertEqual(rec.exit_codes, [], "page cache in memory.current must not trigger recycle")
+
+    def test_optional_hard_cgroup_threshold(self):
+        env = dict(ENV, MEMGUARD_RECYCLE="true", MEMGUARD_HARD_CGROUP_MB="500")
+        with mock.patch.dict(os.environ, env, clear=False):
+            rec = mg._RecordingOs(os)
+            ns = mg._fresh_ns(MODULE_PATH, os_mod=rec)
+            snap = self._snap(cur_mb=505, anon_mb=260)
+            ns["_memguard_snapshot"] = lambda: dict(snap)
+            ns["install_memguard"]()
+            ok = self._wait_for(lambda: 75 in rec.exit_codes)
+            ns["_MEMGUARD_STOP"].set()
+            self.assertTrue(ok, "opt-in MEMGUARD_HARD_CGROUP_MB should recycle on cgroup current")
 
     def test_no_trigger_below_thresholds(self):
         env = dict(ENV, MEMGUARD_RECYCLE="true")
@@ -166,7 +193,7 @@ class GuardTriggerTests(unittest.TestCase):
             rec = mg._RecordingOs(os)
             ns = mg._fresh_ns(MODULE_PATH, os_mod=rec)
             ns["_memguard_cgroup_kb"] = lambda root=None: (0, 0, 0, "proc")
-            ns["_memguard_rss_kb"] = lambda: 480 * 1024
+            ns["_memguard_rss_kb"] = lambda: 425 * 1024
             ns["install_memguard"]()
             ok = self._wait_for(lambda: 75 in rec.exit_codes)
             ns["_MEMGUARD_STOP"].set()
@@ -181,7 +208,8 @@ class GuardTriggerTests(unittest.TestCase):
             ns["_MEMGUARD_STOP"].set()
             self.assertEqual(res["soft_mb"], 300)
             self.assertEqual(res["soft_cgroup_mb"], 420)
-            self.assertEqual(res["hard_mb"], 470)
+            self.assertEqual(res["hard_mb"], 420)
+            self.assertEqual(res["hard_cgroup_mb"], 0)
             self.assertEqual(res["interval"], 5.0)
 
 

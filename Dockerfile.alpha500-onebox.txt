@@ -32599,7 +32599,8 @@ RUN python -m py_compile /tmp/apply_nxt_v522_runtime_correction.py /tmp/nxt_v522
 ENV MALLOC_ARENA_MAX=2 \
     MEMGUARD_SOFT_MB=300 \
     MEMGUARD_SOFT_CGROUP_MB=420 \
-    MEMGUARD_HARD_MB=470 \
+    MEMGUARD_HARD_MB=420 \
+    MEMGUARD_HARD_CGROUP_MB=0 \
     MEMGUARD_INTERVAL_SECONDS=5
 COPY operations /app/operations
 # R11: the engine module is passed too, so the KRX holiday calendar patch lands

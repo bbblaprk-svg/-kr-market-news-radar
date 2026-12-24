@@ -23,8 +23,13 @@ container cgroup instead of only /proc/self/status:
    - cgroup current >= MEMGUARD_SOFT_CGROUP_MB (default 420MB)
    (proc fallback: VmRSS >= MEMGUARD_SOFT_MB).
 3. Hard controlled recycle (os._exit(75), same path used by
-   ls_auth_recovery_r9 / R12) when cgroup current >= MEMGUARD_HARD_MB
-   (default 470MB), evaluated after any trim in the same tick.
+   ls_auth_recovery_r9 / R12) when anon >= MEMGUARD_HARD_MB (default 420MB),
+   evaluated after any trim in the same tick.  Anon is the unreclaimable
+   working set; cgroup memory.current also counts reclaimable file cache and
+   sits near the 512MiB limit during normal operation (measured 2026-12-24:
+   current 470MB with anon only 248MB + file cache 210MB), so it is NOT used
+   as the default hard signal.  Optional last resort:
+   MEMGUARD_HARD_CGROUP_MB (default 0 = off).
    (proc fallback: VmRSS >= MEMGUARD_HARD_MB.)
    Set MEMGUARD_RECYCLE=false to disable the exit (trim-only mode).
 """
@@ -61,6 +66,7 @@ _MEMGUARD_STATE = {
     "soft_mb": 0,
     "soft_cgroup_mb": 0,
     "hard_mb": 0,
+    "hard_cgroup_mb": 0,
     "interval_seconds": 0,
     "recycle_enabled": True,
 }
@@ -145,10 +151,13 @@ def _memguard_should_trim(snap, soft_mb, soft_cgroup_mb):
     return int(snap.get("rss_kb") or 0) >= soft_mb * 1024
 
 
-def _memguard_should_recycle(snap, hard_mb):
+def _memguard_should_recycle(snap, hard_mb, hard_cgroup_mb=0):
     if snap.get("source") != "proc":
+        anon = int(snap.get("cgroup_anon_kb") or 0)
+        if anon > 0 and anon >= hard_mb * 1024:
+            return True
         cur = int(snap.get("cgroup_current_kb") or 0)
-        return cur > 0 and cur >= hard_mb * 1024
+        return bool(hard_cgroup_mb) and cur > 0 and cur >= hard_cgroup_mb * 1024
     return int(snap.get("rss_kb") or 0) >= hard_mb * 1024
 
 
@@ -206,7 +215,8 @@ def install_memguard():
         return {"started": False, "reason": "ALREADY_STARTED"}
     soft_mb = max(64, int(os.getenv("MEMGUARD_SOFT_MB", "300")))
     soft_cgroup_mb = max(64, int(os.getenv("MEMGUARD_SOFT_CGROUP_MB", "420")))
-    hard_mb = max(64, int(os.getenv("MEMGUARD_HARD_MB", "470")))
+    hard_mb = max(64, int(os.getenv("MEMGUARD_HARD_MB", "420")))
+    hard_cgroup_mb = max(0, int(os.getenv("MEMGUARD_HARD_CGROUP_MB", "0")))
     interval = max(1.0, float(os.getenv("MEMGUARD_INTERVAL_SECONDS", "5")))
     trim_min = max(5.0, float(os.getenv("MEMGUARD_TRIM_MIN_SECONDS", "45")))
     recycle = os.getenv("MEMGUARD_RECYCLE", "true").strip().lower() in {"1", "true", "yes", "y", "on"}
@@ -214,6 +224,7 @@ def install_memguard():
         "soft_mb": soft_mb,
         "soft_cgroup_mb": soft_cgroup_mb,
         "hard_mb": hard_mb,
+        "hard_cgroup_mb": hard_cgroup_mb,
         "interval_seconds": interval,
         "recycle_enabled": recycle,
     })
@@ -223,8 +234,8 @@ def install_memguard():
         _MEMGUARD_STATE["started"] = True
         last_trim = 0.0
         last_log = 0.0
-        print("MEMGUARD_R13_STARTED source=%s soft_mb=%d soft_cgroup_mb=%d hard_mb=%d interval=%.0fs recycle=%s pid=%d rss_mb=%.1f cgroup_mb=%.1f anon_mb=%.1f limit_mb=%.1f" % (
-            _MEMGUARD_STATE["source"], soft_mb, soft_cgroup_mb, hard_mb, interval, recycle, os.getpid(),
+        print("MEMGUARD_R13_STARTED source=%s soft_mb=%d soft_cgroup_mb=%d hard_mb=%d hard_cgroup_mb=%d interval=%.0fs recycle=%s pid=%d rss_mb=%.1f cgroup_mb=%.1f anon_mb=%.1f limit_mb=%.1f" % (
+            _MEMGUARD_STATE["source"], soft_mb, soft_cgroup_mb, hard_mb, hard_cgroup_mb, interval, recycle, os.getpid(),
             _MEMGUARD_STATE["rss_kb"] / 1024.0, _MEMGUARD_STATE["cgroup_current_kb"] / 1024.0,
             _MEMGUARD_STATE["cgroup_anon_kb"] / 1024.0, _MEMGUARD_STATE["cgroup_limit_kb"] / 1024.0), flush=True)
         while not _MEMGUARD_STOP.is_set():
@@ -251,13 +262,13 @@ def install_memguard():
                         soft_mb, soft_cgroup_mb, _MEMGUARD_STATE["trims"]), flush=True)
                     snap = after
                     last_log = now_m
-                if _memguard_should_recycle(snap, hard_mb) and recycle:
-                    print("MEMGUARD_RECYCLE source=%s cgroup_mb=%.1f anon_mb=%.1f rss_mb=%.1f peak_cgroup_mb=%.1f peak_mb=%.1f hard_mb=%d action=CONTROLLED_EXIT_75_RENDER_RESTARTS" % (
+                if _memguard_should_recycle(snap, hard_mb, hard_cgroup_mb) and recycle:
+                    print("MEMGUARD_RECYCLE source=%s cgroup_mb=%.1f anon_mb=%.1f rss_mb=%.1f peak_cgroup_mb=%.1f peak_mb=%.1f hard_mb=%d hard_cgroup_mb=%d action=CONTROLLED_EXIT_75_RENDER_RESTARTS" % (
                         snap.get("source") or "proc",
                         (snap.get("cgroup_current_kb") or 0) / 1024.0, (snap.get("cgroup_anon_kb") or 0) / 1024.0,
                         (snap.get("rss_kb") or 0) / 1024.0,
                         _MEMGUARD_STATE["peak_cgroup_kb"] / 1024.0, _MEMGUARD_STATE["peak_kb"] / 1024.0,
-                        hard_mb), flush=True)
+                        hard_mb, hard_cgroup_mb), flush=True)
                     os._exit(75)
                 if (now_m - last_log) >= 300:
                     print("MEMGUARD_HEARTBEAT source=%s cgroup_mb=%.1f anon_mb=%.1f rss_mb=%.1f peak_cgroup_mb=%.1f peak_mb=%.1f trims=%d" % (
@@ -276,7 +287,7 @@ def install_memguard():
 
     threading.Thread(target=_loop, name="memguard", daemon=True).start()
     return {"started": True, "soft_mb": soft_mb, "soft_cgroup_mb": soft_cgroup_mb, "hard_mb": hard_mb,
-            "interval": interval, "recycle": recycle}
+            "hard_cgroup_mb": hard_cgroup_mb, "interval": interval, "recycle": recycle}
 '''
 
 HANDLER_ANCHOR = "class Handler(BaseHTTPRequestHandler):\n"
@@ -363,7 +374,7 @@ def selftest(path: str | Path) -> str:
     stats = ns["memguard_stats"]()
     needed = ("trims", "source", "rss_kb", "cgroup_current_kb", "cgroup_anon_kb", "cgroup_limit_kb",
               "peak_kb", "peak_cgroup_kb", "peak_anon_kb", "after_trim_kb", "soft_mb", "soft_cgroup_mb",
-              "hard_mb", "interval_seconds", "recycle_enabled")
+              "hard_mb", "hard_cgroup_mb", "interval_seconds", "recycle_enabled")
     if not isinstance(stats, dict) or any(k not in stats for k in needed):
         raise RuntimeError("RUNTIME_MEMGUARD_SELFTEST_STATS_SHAPE")
 
@@ -398,7 +409,8 @@ def selftest(path: str | Path) -> str:
         "MEMGUARD_TRIM_MIN_SECONDS", "MEMGUARD_RECYCLE")}
     try:
         _os.environ.update({"MEMGUARD_SOFT_MB": "300", "MEMGUARD_SOFT_CGROUP_MB": "420",
-                            "MEMGUARD_HARD_MB": "470", "MEMGUARD_INTERVAL_SECONDS": "1",
+                            "MEMGUARD_HARD_MB": "420", "MEMGUARD_HARD_CGROUP_MB": "0",
+                            "MEMGUARD_INTERVAL_SECONDS": "1",
                             "MEMGUARD_TRIM_MIN_SECONDS": "5", "MEMGUARD_RECYCLE": "false"})
 
         # 4) soft trim on anon threshold (cgroup current below soft_cgroup).
@@ -428,12 +440,12 @@ def selftest(path: str | Path) -> str:
         if ns1b["memguard_stats"]().get("trims", 0) < 1:
             raise RuntimeError("RUNTIME_MEMGUARD_SELFTEST_TRIM_CGROUP_NOT_CALLED")
 
-        # 6) hard recycle on cgroup_current threshold (os._exit(75) recorded by proxy).
+        # 6) hard recycle on anon threshold (os._exit(75) recorded by proxy).
         _os.environ["MEMGUARD_RECYCLE"] = "true"
         rec = _RecordingOs(_os)
         ns2 = _fresh_ns(path, os_mod=rec)
-        snap2 = {"source": "cgroup_v2", "rss_kb": 260 * 1024, "cgroup_current_kb": 480 * 1024,
-                 "cgroup_anon_kb": 260 * 1024, "cgroup_limit_kb": 512 * 1024}
+        snap2 = {"source": "cgroup_v2", "rss_kb": 300 * 1024, "cgroup_current_kb": 490 * 1024,
+                 "cgroup_anon_kb": 425 * 1024, "cgroup_limit_kb": 512 * 1024}
         ns2["_memguard_snapshot"] = lambda: dict(snap2)
         ns2["install_memguard"]()
         deadline = _time.time() + 6
@@ -442,6 +454,18 @@ def selftest(path: str | Path) -> str:
         ns2["_MEMGUARD_STOP"].set()
         if 75 not in rec.exit_codes:
             raise RuntimeError(f"RUNTIME_MEMGUARD_SELFTEST_RECYCLE_NOT_CALLED:{rec.exit_codes}")
+
+        # 6b) page-cache-heavy total (current > 470, anon low) must NOT recycle.
+        rec_b = _RecordingOs(_os)
+        ns2b = _fresh_ns(path, os_mod=rec_b)
+        snap2b = {"source": "cgroup_v2", "rss_kb": 250 * 1024, "cgroup_current_kb": 480 * 1024,
+                  "cgroup_anon_kb": 250 * 1024, "cgroup_limit_kb": 512 * 1024}
+        ns2b["_memguard_snapshot"] = lambda: dict(snap2b)
+        ns2b["install_memguard"]()
+        _time.sleep(1.2)
+        ns2b["_MEMGUARD_STOP"].set()
+        if rec_b.exit_codes:
+            raise RuntimeError(f"RUNTIME_MEMGUARD_SELFTEST_FALSE_RECYCLE_ON_PAGECACHE:{rec_b.exit_codes}")
 
         # 7) /proc fallback: with no cgroup data, thresholds apply to VmRSS.
         _os.environ["MEMGUARD_RECYCLE"] = "false"
