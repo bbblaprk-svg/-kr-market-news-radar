@@ -236,6 +236,8 @@ if __name__=='__main__':
     # R12: 512MB memory guard (trim arenas + controlled recycle) and volume bridge memory cap.
     print("RUNTIME_MEMGUARD_R12", _memguard_apply(sys.argv[1]))
     print("RUNTIME_MEMGUARD_R12_SELFTEST", _memguard_selftest(sys.argv[1]))
+    result=unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.loadTestsFromName("operations.test_memguard_r13"))
+    if not result.wasSuccessful():raise RuntimeError("RUNTIME_MEMGUARD_R13_TEST_FAILED")
     volume_bridge_path = str(ops_root.parent / "거래량가속_완만상승_LS브리지_V2.py")
     print("VOLUME_BRIDGE_MEMCAP_R12", _volume_memcap_apply(volume_bridge_path))
     print("VOLUME_BRIDGE_MEMCAP_R12_SELFTEST", _volume_memcap_selftest(volume_bridge_path))

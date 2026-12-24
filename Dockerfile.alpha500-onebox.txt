@@ -62,7 +62,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     VOLUME_DIRECTION_HISTORY_PATH=/data/critical_state/가격거래량_발생기록_200.json \
     VOLUME_DIRECTION_STATE_PATH=/data/critical_state/가격거래량_상태복원.json \
     VOLUME_DIRECTION_STATE_BARS=40 \
-    VOLUME_DIRECTION_STATE_SAVE_SECONDS=60 \
+    VOLUME_DIRECTION_STATE_SAVE_SECONDS=300 \
     VOLUME_DIRECTION_MIN_BARS=9 \
     SELECTION_HISTORY_MAX=200 \
     CLOSE_BET_ENABLED=true \
@@ -21165,7 +21165,7 @@ LABEL vwap_v12_ls_5d_backtest="VWAP_V1_2_LS_T8412_5D_BT_V1_0"
 # Read-only reuse of existing LS lazy-history cache. No history re-download.
 # ============================================================================
 ENV V17_ORIGINAL_BRIDGE_ENABLED=true \
-    V17_ORIGINAL_SCAN_INTERVAL_SECONDS=120 \
+    V17_ORIGINAL_SCAN_INTERVAL_SECONDS=300 \
     V17_ORIGINAL_START_DELAY_SECONDS=20 \
     V17_ORIGINAL_MIN_ROWS=130 \
     V17_ORIGINAL_TOP_N=50 \
@@ -31008,7 +31008,7 @@ ENV NXT_V51_ENABLED=true \
     NXT_V51_MIN_STOP_PCT=0.80 \
     VOLUME_DIRECTION_MAX_BARS=800 \
     NXT_V51_SESSION_STATE_BARS=800 \
-    NXT_V51_SESSION_STATE_SAVE_SECONDS=90 \
+    NXT_V51_SESSION_STATE_SAVE_SECONDS=300 \
     NXT_V51_SESSION_STATE_PATH=/data/critical_state/NXT_V5_SESSION_STATE.json.gz
 
 COPY <<'NXT_V51_BRIDGE_PATCH_EOF' /tmp/apply_nxt_v51_bridge.py
@@ -32596,7 +32596,11 @@ RUN python -m py_compile /tmp/apply_nxt_v522_runtime_correction.py /tmp/nxt_v522
 # CRITICAL_STATE_PERSISTENCE_V1_BUILD_MARKER
 # OPERATIONS_PROJECTION_V1: additive same-service dashboard; all earlier collector layers unchanged.
 # R12: cap glibc malloc arenas for the 0.5 vCPU / 512MB instance (many threads + pandas churn).
-ENV MALLOC_ARENA_MAX=2
+ENV MALLOC_ARENA_MAX=2 \
+    MEMGUARD_SOFT_MB=300 \
+    MEMGUARD_SOFT_CGROUP_MB=420 \
+    MEMGUARD_HARD_MB=470 \
+    MEMGUARD_INTERVAL_SECONDS=5
 COPY operations /app/operations
 # R11: the engine module is passed too, so the KRX holiday calendar patch lands
 # in market_session_now() at build time (one patch point, no runtime monkeypatch).
