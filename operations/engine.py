@@ -1,6 +1,6 @@
 """Read-only operational decision projection. Never imports broker clients or writes source caches."""
 from __future__ import annotations
-import json, math, os, re, sqlite3, threading, time, urllib.request
+import hashlib, json, math, os, re, sqlite3, threading, time, urllib.request
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -935,34 +935,41 @@ class Store:
             where+=' AND lane=?';params.append(lane)
         re25_only=(lane=='RE_EXPLOSION_25')
         with self.connect() as c:
+            # COUNT, ordered membership and payload page must be one SQLite read.
+            c.execute("BEGIN")
             try:
-                scoped=where+" AND COALESCE(json_extract(payload,'$.candidate_stale'),0)=0"
-                if re25_only:
-                    scoped+=(" AND json_extract(payload,'$.re25_setup_state') IN ('COMPRESSION_ARMED','RED_NO_CHASE')"
-                             " AND COALESCE(json_extract(payload,'$.re25_runtime_state'),'WATCH')!='INVALIDATED'")
-                total=c.execute('SELECT COUNT(*) FROM candidates WHERE '+scoped,params).fetchone()[0]
-                sql=('SELECT payload FROM candidates WHERE '+scoped+
-                     " ORDER BY CASE json_extract(payload,'$.classification')"+
-                     " WHEN 'PRIME' THEN 0 WHEN 'ARMED' THEN 1"+
-                     " WHEN 'PRE_EXPLOSION_ARMED' THEN 2 WHEN 'WATCH' THEN 3"+
-                     " WHEN 'REJECT' THEN 4 ELSE 5 END,"+
-                     " COALESCE(json_extract(payload,'$.candidate_seen_at'),last_at) DESC, last_at DESC"+
-                     ' LIMIT ? OFFSET ?')
-                rows=[json.loads(z[0]) for z in c.execute(sql,params+[limit,offset])]
-            except sqlite3.OperationalError:
-                # Bounded fallback: never restore the old 1000-row full materialization.
-                recs=[dict(r) for r in c.execute(
-                    'SELECT payload,last_at FROM candidates WHERE '+where+
-                    ' ORDER BY last_at DESC LIMIT 300',params)]
-                pool=[json.loads(z['payload']) for z in recs]
-                pool=[z for z in pool if z.get('candidate_stale') is not True]
-                if re25_only:
-                    pool=[z for z in pool if z.get('re25_setup_state') in ('COMPRESSION_ARMED','RED_NO_CHASE')
-                          and z.get('re25_runtime_state')!='INVALIDATED']
-                pool.sort(key=lambda r:(RANK.get(r.get('classification'),9),
-                    -(dt(r.get('occurred_at')).timestamp() if dt(r.get('occurred_at')) else 0)))
-                total=len(pool);rows=pool[offset:offset+limit]
-        return {'total':total,'rows':rows,'offset':offset,'limit':limit}
+                c.execute("SELECT json_valid('{}')").fetchone()
+                at_key = lambda k: "json_extract(payload, '$."+k+"')"
+            except sqlite3.OperationalError as exc:
+                if "no such function" not in str(exc): raise
+                # Keep SQL LIMIT/OFFSET and sorting even on SQLite without JSON1.
+                # Do not silently replace the whole view by its most recent 300 rows.
+                def field(payload, key):
+                    try: return json.loads(payload).get(key)
+                    except (ValueError, AttributeError, TypeError): return None
+                c.create_function("board_field", 2, field, deterministic=True)
+                at_key = lambda k: "board_field(payload, '"+k+"')"
+            scoped=where+" AND COALESCE("+at_key('candidate_stale')+",0)=0"
+            if re25_only:
+                scoped+=(" AND "+at_key('re25_setup_state')+" IN ('COMPRESSION_ARMED','RED_NO_CHASE')"
+                         " AND COALESCE("+at_key('re25_runtime_state')+",'WATCH')!='INVALIDATED'")
+            ordered=(" FROM candidates WHERE "+scoped+
+                     " ORDER BY CASE "+at_key('classification')+
+                     " WHEN 'PRIME' THEN 0 WHEN 'ARMED' THEN 1 WHEN 'PRE_EXPLOSION_ARMED' THEN 2"+
+                     " WHEN 'WATCH' THEN 3 WHEN 'REJECT' THEN 4 ELSE 5 END,"+
+                     " COALESCE("+at_key('candidate_seen_at')+",last_at) DESC, last_at DESC, key ASC")
+            # A bounded, streaming fingerprint identifies shifts in membership/order
+            # between pages. It is not a snapshot of live prices.
+            digest=hashlib.sha256()
+            total=0
+            for member in c.execute("SELECT key"+ordered,params):
+                digest.update(member[0].encode('utf-8')+b'\n')
+                total+=1
+            rows=[json.loads(z[0]) for z in c.execute(
+                "SELECT payload"+ordered+' LIMIT ? OFFSET ?',params+[limit,offset])]
+        end=offset+len(rows)
+        return {'total':total,'rows':rows,'offset':offset,'limit':limit,
+                'next_offset':end if end<total else None,'board_revision':digest.hexdigest()}
 
     def active_payloads(self,market,lane=None,limit=1500):
         with self.connect() as c:
@@ -1557,8 +1564,17 @@ class Operations:
         if kind=='status':return 200,clean(self.runtime or {'status':'PENDING','storage':self.storage_info(),'version':VERSION})
         if kind=='board':
             data=self.store.board(m,limit,offset,lane)
+            expected=(q.get('board_revision') or [None])[0]
+            revision=data.get('board_revision')
+            if expected and revision and expected!=revision:
+                return 409,{'error':'BOARD_CHANGED_RESTART_AT_ZERO','market':m,'lane':lane,'offset':offset}
             rows=data['rows']
             return 200,clean({'market':m,'rows':rows,'total':data['total'],'offset':offset,
+                              'limit':data.get('limit',limit),
+                              'next_offset':data.get('next_offset',offset+len(rows) if offset+len(rows)<data['total'] else None),
+                              'board_revision':revision,
+                              'board_status':data.get('status') or 'AVAILABLE',
+                              'page_row_count':len(rows),
                               'status':(self.runtime.get('markets',{}).get(m) or {}).get('status','PENDING'),
                               'scan':self.runtime.get('markets',{}).get(m,{}),
                               'candidate_refresh_at':self.runtime.get('candidate_refresh_at'),

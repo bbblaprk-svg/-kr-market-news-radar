@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -509,25 +510,38 @@ class LimitAttackTracker:
                 last_session_update_at=self.last_meta.get("updated_at"),reference_only=True)
             return dict(self.last_meta)
         normalized = {}
+        rejected = Counter()
+        input_rows = 0
         for row in rows or []:
+            input_rows += 1
             if not isinstance(row, dict) or venue(row)!="KRX":
+                rejected["VENUE_UNVERIFIED"] += 1
                 continue
             c = str(_pick(row, "code", "symbol") or "").strip().upper()
             if c.isdigit() and 0 < len(c) <= 6:
                 c = c.zfill(6)
             if not c:
+                rejected["INVALID_CODE"] += 1
                 continue
             snap = _normalize(row, _context_for(c, contexts), current)
             at=_dt(snap.get("price_asof"))
-            if not at or at.date()!=current.date() or operational_trade_session("KRX",at)!="KRX_REGULAR" or snap.get("quote_grade") not in ("EXCHANGE","REST_CURRENT"):continue
+            if not at or at.date()!=current.date() or operational_trade_session("KRX",at)!="KRX_REGULAR" or snap.get("quote_grade") not in ("EXCHANGE","REST_CURRENT"):
+                rejected["QUOTE_TIME_OR_SOURCE_UNVERIFIED"] += 1
+                continue
             prior=self.states.get(c,{})
             if prior.get("limit_attack_trade_date")==day:
                 before=_dt(prior.get("limit_attack_prev_at"))
-                if before and at<=before:continue
+                if before and at<=before:
+                    rejected["QUOTE_NOT_ADVANCED"] += 1
+                    continue
                 # A repeated REST response with no new cumulative volume cannot
                 # prove a new impulse/reacceleration or confirmation sample.
                 prev_vol=_num(prior.get("limit_attack_prev_volume"))
-                if snap.get("quote_grade")=="REST_CURRENT" and prev_vol is not None and (snap.get("volume") is None or snap["volume"]<=prev_vol):continue
+                if snap.get("quote_grade")=="REST_CURRENT" and prev_vol is not None and (snap.get("volume") is None or snap["volume"]<=prev_vol):
+                    rejected["REST_VOLUME_NOT_ADVANCED"] += 1
+                    continue
+            if c in normalized:
+                rejected["DUPLICATE_CODE"] += 1
             normalized[c] = snap
 
         # Same-sector synchronized strong peers, computed from the same live KRX snapshot.
@@ -578,7 +592,12 @@ class LimitAttackTracker:
             st = s.get("limit_attack_state")
             counts[st] = counts.get(st, 0) + 1
         self.last_meta = {
-            "status": "READY",
+            "status": "READY" if normalized else "PENDING",
+            "reason": "VALID_INPUT_OBSERVED" if normalized else "NO_NEW_VERIFIED_KRX_QUOTES",
+            "input_rows": input_rows,
+            "valid_new_quote_symbols": len(normalized),
+            "evaluated_tracked_symbols": sum(c in normalized for c in track_codes),
+            "input_rejections": dict(rejected),
             "version": VERSION,
             "session_active": True,
             "reference_only": False,
@@ -605,10 +624,11 @@ class LimitAttackTracker:
             -(_num(r.get("change_pct")) or -999),
             r.get("code") or "",
         ))
-        if self.last_meta.get("session_active") is False:
+        if self.last_meta.get("status") != "READY":
+            closed = self.last_meta.get("session_active") is False
             rows=[dict(r,decision="PENDING",data_status="PENDING",classification="WATCH",
-                       entry_eligible=False,price_origin="EOD_RETAINED",
-                       limit_attack_entry_decision="SESSION_CLOSED_REFERENCE_ONLY") for r in rows]
+                       entry_eligible=False,price_origin="EOD_RETAINED" if closed else "REFERENCE_ONLY",
+                       limit_attack_entry_decision="SESSION_CLOSED_REFERENCE_ONLY" if closed else "INPUT_PENDING_REFERENCE_ONLY") for r in rows]
         total = len(rows)
         return {
             "market": market,

@@ -21,6 +21,7 @@ This adapter never writes the broker-owned /data/alpha500_bars.sqlite3 cache.
 """
 
 import functools
+from collections import Counter
 from contextlib import contextmanager
 import json
 import math
@@ -371,25 +372,31 @@ class TopdownRuntime:
     # Daily prefilter
     # ------------------------------------------------------------------
     def _closed_daily(
-        self, hist, symbol: str, current
+        self, hist, symbol: str, current, diagnostics=None
     ) -> Optional[pd.DataFrame]:
-        bars = hist.get(symbol, [])
+        def pending(reason):
+            if diagnostics is not None:
+                diagnostics[symbol] = reason
+            return None
+
         expected = e.last_closed_session(current)
-
-        if not bars or not expected:
-            return None
-
+        if not expected:
+            return pending("KRX_COMPLETED_SESSION_UNVERIFIED")
+        bars = hist.get(symbol, [])
+        if not bars:
+            return pending("HISTORY_ROWS_UNAVAILABLE")
         bars = [z for z in bars if z.get("date") and z["date"] <= expected]
-        if len(bars) < 220 or bars[-1].get("date") != expected:
-            return None
-
+        if not bars or bars[-1].get("date") != expected:
+            return pending("EXPECTED_DAILY_DATE_MISSING")
+        if len(bars) < 220:
+            return pending("INSUFFICIENT_220_DAILY_BARS")
         required_days = e.recent_sessions(expected, 220)
         if not required_days or len(required_days) != 220:
-            return None
+            return pending("KRX_220_SESSION_CALENDAR_UNVERIFIED")
         x = pd.DataFrame(bars[-260:]).copy()
         required = {"open", "high", "low", "close", "volume"}
         if not required.issubset(x.columns):
-            return None
+            return pending("OHLCV_COLUMNS_UNAVAILABLE")
 
         for k in ("open", "high", "low", "close", "volume"):
             x[k] = pd.to_numeric(x[k], errors="coerce")
@@ -405,7 +412,11 @@ class TopdownRuntime:
               & (x.low <= x.open) & (x.low <= x.close) & (x.high >= x.open) & (x.high >= x.close)]
         x = x.drop_duplicates(subset=["date"], keep=False)
         x = x.sort_values("date").reset_index(drop=True)
-        return x if len(x) >= 220 and list(x["date"].tail(220)) == list(required_days) else None
+        if len(x) < 220:
+            return pending("INSUFFICIENT_VALID_220_BARS")
+        if list(x["date"].tail(220)) != list(required_days):
+            return pending("DAILY_WINDOW_GAP_OR_WRONG_SESSION")
+        return x
 
     def _daily_prefilter(
         self,
@@ -418,6 +429,7 @@ class TopdownRuntime:
         state_rows = []
         pending_history = 0
         pending_codes = set()
+        daily_diagnostics = {}
         rejected_step1 = 0
         no_chase = 0
 
@@ -430,7 +442,7 @@ class TopdownRuntime:
                             daily_history_pending=pending_history, daily_history_ready=i-1-pending_history,
                             daily_pass=len(ready), daily_step1_rejected=rejected_step1, daily_no_chase=no_chase)
             c = _code(r.get(key_col))
-            d = self._closed_daily(hist, c, current)
+            d = self._closed_daily(hist, c, current, daily_diagnostics)
             if d is None:
                 pending_history += 1
                 pending_codes.add(c)
@@ -474,6 +486,7 @@ class TopdownRuntime:
             ma20 = _n(last.ma20)
             atrd = _n(last.atr14)
             if not ma20 or not atrd or atrd <= 0:
+                daily_diagnostics[c] = "DAILY_INDICATOR_UNAVAILABLE"
                 pending_history += 1
                 pending_codes.add(c)
                 continue
@@ -520,6 +533,8 @@ class TopdownRuntime:
         return ready, {
             "daily_history_ready_count": len(light) - pending_history,
             "daily_history_pending_count": pending_history,
+            "daily_pending_reason_counts": dict(Counter(daily_diagnostics.values())),
+            "daily_pending_reasons": daily_diagnostics,
             "daily_step1_reject_count": rejected_step1,
             "daily_no_chase_count": no_chase,
             "daily_step1_pass_count": len(ready),

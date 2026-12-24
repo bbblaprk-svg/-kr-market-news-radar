@@ -99,10 +99,14 @@ def project_board(ops,e,snap,lane,q,lane_rows,session_active):
         if k not in keys and (lane is None or k[0]==lane or lane=="RS_HANDOFF" and k[0] in ("ASYMMETRIC_RS","CAPITAL_HANDOFF")):
             discovery.append(dict(r,venue="NXT",native_entry_gate_status="PENDING",proxy_only=True))
     rows=[project_row(r,registry.get((r.get("lane"),r.get("code"))),e,now,active) for r in discovery]
+    alias_source={"RS_DAILY_DISCOVERY":"ASYMMETRIC_RS","ROTATION_DAILY_PROXY":"CAPITAL_HANDOFF"}.get(lane)
+    if alias_source:
+        rows=[dict(r,producer_lane=alias_source,reference_alias=True,classification="WATCH" if r.get("classification")!="REJECT" else "REJECT",
+                   decision="PENDING",entry_eligible=False) for r in rows]
     focus=[r for r in rows if r["entry_eligible"]]
     monitor=[r for r in rows if not r["entry_eligible"]]
     try:
-        limit=max(20,min(10000,int((q.get("limit") or ["80"])[0])))
+        limit=max(20,min(300,int((q.get("limit") or ["80"])[0])))
         offset=max(0,int((q.get("offset") or ["0"])[0]))
     except (TypeError,ValueError):limit,offset=80,0
     native=snap.get("native_minute_series") or {}
@@ -115,7 +119,15 @@ def project_board(ops,e,snap,lane,q,lane_rows,session_active):
     # BANDWIDTH_GUARD_V1: with no focus rows the page already is the monitor page,
     # so monitor_rows only repeated every row (about 40% of the NXT response).
     duplicate_page=bool(page) and len(page)==len(monitor_page) and [r.get("code") for r in page]==[r.get("code") for r in monitor_page]
+    import hashlib
+    revision=hashlib.sha256(json.dumps(
+        [snap.get("captured_at"),[(r.get("lane"),r.get("code"),r.get("entry_eligible")) for r in focus+monitor]],
+        separators=(",",":"),default=str).encode("utf-8")).hexdigest()
     return {"market":"NXT","status":status,"rows":page,"total":len(rows),"offset":offset,
+            "limit":limit,"next_offset":offset+len(page) if offset+len(page)<len(rows) else None,
+            "page_row_count":len(page),"pool_revision":revision,
+            "producer_lane":alias_source or lane,"independent_producer":False if alias_source else None,
+            "result_origin":"REFERENCE_ALIAS" if alias_source else "NXT_LANE_PROJECTION",
             "focus_total":len(focus),"monitor_total":len(monitor),"registry_total":len(rows),"monitor_rows":[] if duplicate_page else monitor_page,
             "research_rows":[],"research_total":0,"pool_status":"CURRENT_FOCUS" if focus else "DATA_PENDING" if not lane_complete else "NO_CURRENT_FOCUS",
             "nxt_eod_retained":not active,"nxt_eod_trade_date":snap.get("trade_date"),"nxt_authority_total":snap.get("authority_total"),
