@@ -1,6 +1,6 @@
 """Read-only operational decision projection. Never imports broker clients or writes source caches."""
 from __future__ import annotations
-import json, math, os, re, sqlite3, threading, time, urllib.request
+import gzip, json, math, os, re, sqlite3, threading, time, urllib.request
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -293,10 +293,15 @@ def apply_runtime_quote(row,quote,current):
     return out, before!=after
 
 def get_json(url):
-    req = urllib.request.Request(url, headers={'User-Agent': VERSION, 'Accept': 'application/json'})
+    # Ask for gzip; the ledger server compresses large responses ~10x when the
+    # client advertises Accept-Encoding (urllib does not by default).
+    req = urllib.request.Request(url, headers={'User-Agent': VERSION, 'Accept': 'application/json', 'Accept-Encoding': 'gzip'})
     with urllib.request.urlopen(req, timeout=12) as r:
         if r.status != 200: raise ValueError('HTTP_' + str(r.status))
-        return json.loads(r.read(16_000_000))
+        raw = r.read(16_000_000)
+        encoding = str(r.headers.get('Content-Encoding') or '').lower()
+        if 'gzip' in encoding: raw = gzip.decompress(raw)
+        return json.loads(raw)
 
 class HistorySnapshot:
     """Bounded per-symbol reads; never materialize the full market's daily bars in RAM."""

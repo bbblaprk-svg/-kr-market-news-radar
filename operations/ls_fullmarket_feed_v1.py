@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
+import gzip
 import json
 
 LOG = logging.getLogger('ls_fullmarket_feed')
@@ -88,8 +89,10 @@ def load_members(venue):
     # Public, read-only, non-broker request. No secrets. Exactly one page.
     base=os.getenv('LS_FULLMARKET_KIS_BASE','https://quant-signal-v3-7-51-clean2.onrender.com').rstrip('/')
     url=base+'/api/ledger/live/rows?'+urlencode({'market':venue,'offset':0,'limit':5000})
-    with urlopen(Request(url,headers={'Accept':'application/json','User-Agent':VERSION}),timeout=12) as r:
-        return membership(json.loads(r.read(16_000_000)),venue)
+    with urlopen(Request(url,headers={'Accept':'application/json','Accept-Encoding':'gzip','User-Agent':VERSION}),timeout=12) as r:
+        raw=r.read(16_000_000)
+        if 'gzip' in str(r.headers.get('Content-Encoding') or '').lower(): raw=gzip.decompress(raw)
+        return membership(json.loads(raw),venue)
 
 
 def parse_quotes(data, venue, codes):
